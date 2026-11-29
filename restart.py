@@ -222,12 +222,7 @@ def _child_environment(project_root: Path, metadata: dict) -> dict[str, str]:
 def _spawn_flags() -> tuple[int, bool]:
     """Return creation flags/start-new-session for a detached replacement."""
     if os.name == "nt":
-        flags = (
-            subprocess.CREATE_NEW_PROCESS_GROUP
-            | subprocess.CREATE_NO_WINDOW
-            | subprocess.DETACHED_PROCESS
-        )
-        return flags, False
+        return subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW, False
     return 0, True
 
 

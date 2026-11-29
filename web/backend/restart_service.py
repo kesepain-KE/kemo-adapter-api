@@ -169,11 +169,7 @@ class RestartService:
         creationflags = 0
         start_new_session = False
         if os.name == "nt":
-            creationflags = (
-                subprocess.CREATE_NEW_PROCESS_GROUP
-                | subprocess.CREATE_NO_WINDOW
-                | subprocess.DETACHED_PROCESS
-            )
+            creationflags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
         else:
             start_new_session = True
         try:
