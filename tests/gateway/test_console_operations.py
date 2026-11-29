@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
@@ -489,6 +490,46 @@ def test_body_retention_keeps_historical_summary(tmp_path, monkeypatch):
         assert invoke(client, create_key(client)["token"], "req_prune").json()["status"] == "completed"
         assert len(client.get("/admin/api/logs").json()["items"]) == 2
         assert client.get("/admin/api/logs/old/1").json()["detail"] is None
+
+
+@pytest.mark.parametrize(("hours", "failed_hours"), [(24, 168), (240, 240)], ids=["24h", "240h"])
+def test_failed_details_have_a_seven_day_retention_floor(tmp_path, monkeypatch, hours, failed_hours):
+    now = datetime(2026, 11, 25, tzinfo=timezone.utc)
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr("gateway.catalog.store.datetime", FixedDatetime)
+    attempts = [
+        ("completed_at_cutoff", "completed", hours),
+        ("completed_old", "completed", hours + 1),
+        ("cancelled_old", "cancelled", hours + 1),
+        ("running_old", "running", hours + 1),
+        ("failed_25h", "failed", 25),
+        ("failed_at_cutoff", "failed", failed_hours),
+        ("failed_old", "failed", failed_hours + 1),
+    ]
+    with closing(Store(tmp_path, detail_retention_hours=hours)) as store, store.transaction() as db:
+        for identity, status, age in attempts:
+            started_at = (now - timedelta(hours=age)).isoformat()
+            db.execute("""INSERT INTO attempts(request_id,attempt_no,response_id,deployment_id,upstream_id,
+                model,started_at,status,price) VALUES(?,1,?,'deployment','upstream','model',?,?,'{}')""",
+                (identity, identity, started_at, status))
+            db.execute("INSERT INTO attempt_details VALUES(?,1,'{}')", (identity,))
+            db.execute("INSERT INTO usage_evidence VALUES(?,1,'unknown','{}')", (identity,))
+            db.execute("INSERT INTO cost_records VALUES(?,1,0,'USD',0)", (identity,))
+        tables = ("attempts", "usage_evidence", "cost_records")
+        before = {table: db.execute(f"SELECT * FROM {table} ORDER BY request_id").fetchall() for table in tables}
+
+        store.prune_details(db)
+
+        assert {row[0] for row in db.execute("SELECT request_id FROM attempt_details")} == {
+            "completed_at_cutoff", "failed_25h", "failed_at_cutoff",
+        }
+        for table in tables:
+            assert db.execute(f"SELECT * FROM {table} ORDER BY request_id").fetchall() == before[table]
 
 
 @pytest.mark.parametrize("encoding", ["yaml", "json", "compressed"])

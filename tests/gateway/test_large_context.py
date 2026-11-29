@@ -145,6 +145,81 @@ def test_trace_truncation_includes_metadata_escaping_and_utf8_in_budget(text):
     assert truncated["body"].encode("utf-8").decode("utf-8") == truncated["body"]
 
 
+def test_truncated_trace_keeps_structured_error_ahead_of_large_request_and_output():
+    error_body = '上游"暂不可用"\\请重试\n' + SECRET
+    response = {
+        "output": [{"text": "大响应" * 2000}],
+        "error": {"code": "PROVIDER_UNAVAILABLE", "details": {"upstream_body": error_body}},
+    }
+    trace = AttemptTrace({"text": "大请求" * 2000}, response=response, secrets=(SECRET,))
+    complete = trace.payload(64 * 1024)
+    assert list(complete["response"]) == ["output", "error"]
+
+    max_bytes = 512
+    truncated = trace.payload(max_bytes)
+    preview = truncated["body"]
+    redacted = json.dumps(error_body.replace(SECRET, "[REDACTED]"), ensure_ascii=False)
+    assert truncated["truncated"] is True
+    assert preview.startswith('{"response": {"error":')
+    assert '"code": "PROVIDER_UNAVAILABLE"' in preview
+    assert f'"upstream_body": {redacted}' in preview
+    assert SECRET not in preview
+    assert preview.encode("utf-8").decode("utf-8") == preview
+    assert len(json.dumps(truncated, ensure_ascii=False).encode("utf-8")) <= max_bytes
+    assert truncated["original_bytes"] == len(json.dumps(complete, ensure_ascii=False).encode("utf-8"))
+    assert list(response) == ["output", "error"]
+    assert response["error"]["details"]["upstream_body"] == error_body
+
+
+@pytest.mark.parametrize("response", [
+    {"output": "ok"},
+    {"output": "ok", "error": None},
+    {"output": "ok", "error": "not a structured error"},
+], ids=["missing", "null", "text"])
+def test_trace_without_structured_error_keeps_serialization_order(response):
+    trace = AttemptTrace({"text": "large request " * 100}, response=response)
+    expected = json.dumps({
+        "tenant_id": trace.tenant_id, "operation": trace.operation,
+        "request": trace.request, "response": response, "upstream_exchanges": trace.exchanges,
+    }, ensure_ascii=False)
+    assert json.dumps(trace.payload(4096), ensure_ascii=False) == expected
+    truncated = trace.payload(256)
+    assert truncated["truncated"] is True
+    assert expected.startswith(truncated["body"])
+
+
+def test_admin_detail_keeps_redacted_upstream_error_after_large_request(tmp_path, monkeypatch):
+    error_body = "上游暂不可用: " + SECRET
+
+    def handler(_):
+        return httpx.Response(503, text=error_body)
+
+    with instance(tmp_path, monkeypatch, handler, Settings(log_detail_max_bytes=768)) as (client, _):
+        add_upstream(client)
+        register(client)
+        token = mutate(client, "/keys", {"name": "error trace"}, key=True).json()["token"]
+        identity = "req_large_error"
+        response = client.post("/model/responses", headers={
+            "Authorization": f"Bearer {token}", "X-Kemo-Protocol-Version": "2.0",
+            "Idempotency-Key": identity,
+        }, json={
+            "protocol_version": "2.0", "request_id": identity, "model": "stable", "stream": False,
+            "input": [{"type": "message", "id": "msg_user", "role": "user",
+                       "content": [{"type": "text", "text": "large request " * 1000}]}],
+        })
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "failed"
+        attempt, = client.get("/admin/api/logs", params={"status": "failed"}).json()["items"]
+        saved = client.get(f"/admin/api/logs/{attempt['request_id']}/{attempt['attempt_no']}")
+        assert saved.status_code == 200, saved.text
+        detail = saved.json()["detail"]
+        assert detail["truncated"] is True
+        assert '"code": "PROVIDER_UNAVAILABLE"' in detail["body"]
+        assert '"upstream_body": "上游暂不可用: [REDACTED]"' in detail["body"]
+        assert SECRET not in saved.text
+        assert len(json.dumps(detail, ensure_ascii=False).encode("utf-8")) <= 768
+
+
 def test_details_stay_in_memory_until_finish_and_preserve_response_and_usage(tmp_path, monkeypatch):
     seen_start = []
     output = "untruncated response " * 200

@@ -36,6 +36,10 @@ def media_payload(request):
             if block.get("type") == "input_audio":
                 assert block["input_audio"]["format"] == "wav"
                 return "audio/wav", base64.b64decode(block["input_audio"]["data"]), prompt
+            if block.get("type") == "video_url":
+                prefix, encoded = block["video_url"]["url"].split(",", 1)
+                assert prefix == "data:video/mp4;base64"
+                return "video/mp4", base64.b64decode(encoded), prompt
             if block.get("type") == "file":
                 assert block["file"]["filename"] == "document.pdf"
                 prefix, encoded = block["file"]["file_data"].split(",", 1)
@@ -53,11 +57,9 @@ def reply(adapter, text):
     return httpx.Response(200, json=chat_response(text))
 
 
-@pytest.mark.parametrize(("adapter", "modalities"), [
-    ("openai-chat", ["audio", "file"]),
-    ("gemini", ["audio", "video", "file"]),
-])
-def test_builtin_samples_reach_real_adapters_and_confirm_registration_and_reprobe(tmp_path, monkeypatch, adapter, modalities):
+@pytest.mark.parametrize("adapter", ["openai-chat", "gemini"])
+def test_builtin_samples_reach_real_adapters_and_confirm_registration_and_reprobe(tmp_path, monkeypatch, adapter):
+    modalities = ["audio", "video", "file"]
     received = []
     def handler(request):
         if request.method == "GET":
@@ -89,16 +91,13 @@ def test_builtin_samples_reach_real_adapters_and_confirm_registration_and_reprob
         assert model["capabilities"]["input_modalities"] == ["text", *modalities]
         operations = model["capabilities"]["extensions"]["operations"]
         assert operations["audio_transcription"] is True
-        assert operations.get("video_understanding", False) == ("video" in modalities)
+        assert operations["video_understanding"] is True
         assert received == modalities
         evidence = json.loads(model["evidence"])["checks"]
-        for mime, (modality, _, _, sample_id) in SAMPLES.items():
-            if modality in modalities:
-                assert evidence[modality] == {
-                    "status": "supported", "reason": "response-confirmed", "sample_id": sample_id,
-                }
-            else:
-                assert evidence[modality]["reason"] == "adapter-not-implemented"
+        for modality, _, _, sample_id in SAMPLES.values():
+            assert evidence[modality] == {
+                "status": "supported", "reason": "response-confirmed", "sample_id": sample_id,
+            }
         records = sorted(app.state.assets.root.glob("*/*/metadata.json"))
         assert len(records) == len(modalities)
         for record in records:
@@ -119,6 +118,37 @@ def test_builtin_samples_reach_real_adapters_and_confirm_registration_and_reprob
         reasoning_checks = 6 if adapter == "openai-chat" else 0
         assert len(after["attempts"]) == 2 * (5 + len(modalities) + reasoning_checks)
         assert all(attempt["status"] != "running" for attempt in after["attempts"])
+
+
+def test_reasoning_budget_leaves_room_for_basic_and_media_answers(tmp_path, monkeypatch):
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": []})
+        body = json.loads(request.content)
+        if body.get("stream") or body.get("tools") or body.get("response_format"):
+            return httpx.Response(400, json={"error": "not supported"})
+        media = media_payload(request)
+        answer = SAMPLES[media[0]][2] if media else "OK"
+        budget = body["max_tokens"]
+        if budget < 132:
+            raw = chat_response("Red, Green" if media and media[0] == "video/mp4" else "")
+            raw["choices"][0]["finish_reason"] = "length"
+            raw["usage"].update(completion_tokens=budget, completion_tokens_details={"reasoning_tokens": 123})
+        else:
+            raw = chat_response(answer)
+            raw["usage"].update(completion_tokens=132, completion_tokens_details={"reasoning_tokens": 125})
+        return httpx.Response(200, json=raw)
+
+    with instance(tmp_path, monkeypatch, handler) as (client, _):
+        add_upstream(client, auth_scheme="none")
+        response = mutate(client, "/upstreams/local/register", {"models": [{
+            "upstream_model": "remote", "public_model": "reasoning-media",
+        }]})
+        assert response.status_code == 200, response.text
+        report = response.json()["detection"][0]
+        assert report["checks"]["text"]["status"] == "supported"
+        assert all(report["checks"][modality]["status"] == "supported" for modality in ("audio", "video", "file"))
+        assert state(client)["models"][0]["verification"] == "verified"
 
 
 def test_generic_or_incorrect_media_answers_do_not_confirm_capabilities(tmp_path, monkeypatch):

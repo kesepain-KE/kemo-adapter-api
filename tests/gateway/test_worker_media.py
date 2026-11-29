@@ -138,3 +138,60 @@ def create_adapter(transport): return Adapter()
             await stream.aclose()
             await adapter.close()
     asyncio.run(scenario())
+
+
+def test_worker_asset_scan_tolerates_non_block_content(tmp_path):
+    """reasoning 的 content 是字符串、tool_call 的是 None；资产扫描只认块列表，不能被逐字符/None 拖崩。
+
+    回归背景：extensions.py 的资产预扫描对每个 input 项无条件 `for block in item.get("content", [])`，
+    遇到 reasoning（str）会把单个字符当块、遇到 tool_call（None）直接 TypeError，
+    结果带推理历史的第二轮请求在父进程 4-6ms 内抛 AttributeError，被 runtime 转成 ADAPTER_BAD_RESULT。
+    """
+    (tmp_path / "manifest.yaml").write_text(yaml.safe_dump({
+        "id": "scan-media", "name": "Scan media", "version": "1.0.0", "contract_version": "1.0",
+        "operations": ["llm"], "discovery": False, "tools": False, "streaming": False,
+        "auth_schemes": [{"id": "none", "location": "none"}], "usage_semantics": "unknown",
+        "media": {"input": ["text", "file"], "output": ["text"]},
+    }), encoding="utf-8")
+    (tmp_path / "adapter.py").write_text('''
+from core.provider_contract import ProviderResult
+class Adapter:
+    async def execute(self, request, context, model, upstream, headers):
+        return ProviderResult("completed", [{
+            "id": "msg_ok", "type": "message", "role": "assistant",
+            "content": [{"type": "text", "text": "ok"}]}])
+    async def stream(self, *args):
+        raise NotImplementedError
+def create_adapter(transport): return Adapter()
+''', encoding="utf-8")
+
+    async def scenario():
+        adapter = await WorkerAdapter.start(tmp_path, read_manifest(tmp_path, "protocol_adapters"))
+        try:
+            result = await adapter.execute(
+                KemoRequest.create(model="media", input=[
+                    {"type": "message", "id": "msg_user", "role": "user",
+                     "content": [{"type": "text", "text": "hi"}]},
+                    # 推理历史：content 是字符串，不是块列表
+                    {"type": "reasoning", "id": "rs_1", "content": "thinking about it",
+                     "summary": None, "provider_state": None},
+                    # 工具调用：content 缺失，序列化后是 None
+                    {"type": "tool_call", "id": "call_1", "call_id": "callid_1",
+                     "name": "noop", "arguments": {}},
+                    {"type": "tool_result", "id": "result_1", "call_id": "callid_1",
+                     "name": "noop", "is_error": False,
+                     "content": [{"type": "text", "text": "done"}]},
+                ]),
+                RequestContext("tenant", "user", "req_scan", "resp_scan", "trace_scan",
+                               assets=AssetStore(tmp_path / "assets").bind("tenant", "user")),
+                "native",
+                Upstream(id="media", name="Media", adapter_id="scan-media",
+                         base_url="https://example.com").model_dump(mode="json"),
+                RequestHeaders(),
+            )
+            assert result.status == "completed"
+            assert result.output[0]["content"][0]["text"] == "ok"
+        finally:
+            await adapter.close()
+
+    asyncio.run(scenario())

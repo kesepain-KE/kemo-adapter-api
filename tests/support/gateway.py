@@ -124,9 +124,9 @@ def install_fixtures(registry, *fixtures, disabled=(), system_prompt=""):
                 return await fixture.rerank(request, context)
         return FixtureAdapter
 
-    async def build_candidate(catalog):
+    async def build_candidate(catalog, **kwargs):
         with patch("gateway.runtime.BUILTINS", BUILTINS + tuple(adapters)):
-            return await build(catalog)
+            return await build(catalog, **kwargs)
 
     async def initialize():
         upstreams, models, deployments = [], [], []

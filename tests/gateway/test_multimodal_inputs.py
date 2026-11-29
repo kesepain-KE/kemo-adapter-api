@@ -26,13 +26,12 @@ def test_native_media_inputs_reach_upstream_and_unsupported_outputs_are_rejected
     media = [
         ("audio", "audio/wav", b"RIFF\x10\x00\x00\x00WAVEfmt "),
         ("file", "application/pdf", b"%PDF-1.7\n% test\n"),
+        ("video", "video/mp4", b"\x00\x00\x00\x18ftypisom"),
     ]
-    if adapter == "gemini":
-        media.append(("video", "video/mp4", b"\x00\x00\x00\x18ftypisom"))
     capabilities = {
         "streaming": False, "input_modalities": ["text", *(kind for kind, _, _ in media)],
         "output_modalities": ["text"],
-        "extensions": {"operations": {"audio_transcription": True, **({"video_understanding": True} if adapter == "gemini" else {})}},
+        "extensions": {"operations": {"audio_transcription": True, "video_understanding": True}},
     }
     with instance(tmp_path, monkeypatch, handler, settings) as (client, _):
         add_upstream(client, adapter=adapter, auth_scheme="api-key" if adapter == "gemini" else "bearer")
@@ -50,7 +49,7 @@ def test_native_media_inputs_reach_upstream_and_unsupported_outputs_are_rejected
                            **({"filename": filename} if kind == "file" else {})})
         body = {
             "protocol_version": "2.0", "request_id": "req_native_media", "model": "stable", "stream": False,
-            "metadata": {"session_id": "s1"},
+            "metadata": {"session_id": "s1", "capability": "video_understanding"},
             "input": [{"type": "message", "id": "msg_media", "role": "user",
                        "content": [{"type": "text", "text": "Describe these inputs."}, *blocks]}],
         }
@@ -73,6 +72,9 @@ def test_native_media_inputs_reach_upstream_and_unsupported_outputs_are_rejected
             assert parts[1] == {"type": "file", "file": {
                 "filename": "sample.pdf",
                 "file_data": "data:application/pdf;base64," + base64.b64encode(media[1][2]).decode(),
+            }}
+            assert parts[2] == {"type": "video_url", "video_url": {
+                "url": "data:video/mp4;base64," + base64.b64encode(media[2][2]).decode(),
             }}
         model = state(client)["models"][0]
         response = mutate(client, "/models/stable", {"capabilities": {

@@ -79,7 +79,7 @@ def test_selected_model_is_probed_registered_and_editable(tmp_path, monkeypatch)
         assert caps["structured_output"]["schema_subset"] == ["json_schema"]
         assert caps["input_modalities"] == ["text", "image"]
         assert caps["limits"] == {"context_window": 65536, "max_output_tokens": 4096}
-        assert len(state(client)["attempts"]) == 15
+        assert len(state(client)["attempts"]) == 16  # Includes the video sample.
         assert all(attempt["source"] == "exact" for attempt in state(client)["attempts"])
         report = response.json()["detection"][0]
         assert report["checks"]["vision"]["status"] == "supported"

@@ -43,10 +43,10 @@ def test_model_test_uses_selected_deployment_and_probe_only_previews(tmp_path, m
             "status": "unknown", "reason": "response-not-confirmed", "sample_id": "audio-code-v1",
         }
         assert result["checks"]["file"]["reason"] == "response-not-confirmed"
-        assert result["checks"]["video"]["reason"] == "adapter-not-implemented"
+        assert result["checks"]["video"]["reason"] == "response-not-confirmed"
         assert result["checks"]["output.audio"]["status"] == "unsupported"
         assert result["capabilities"]["input_modalities"] == ["text"]
-        assert len(state(client)["attempts"]) == 14  # Existing checks plus six reasoning candidates.
+        assert len(state(client)["attempts"]) == 15  # Includes the video sample and six reasoning candidates.
         assert all(result["checks"]["reasoning." + effort]["status"] == "unknown"
                    for effort in ("minimal", "low", "medium", "high", "xhigh", "max"))
         after = state(client)

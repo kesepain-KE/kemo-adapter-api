@@ -105,7 +105,7 @@ def _release(seed, *, broken=False, conflict=False):
     source = "this is invalid python!" if broken else (
         "from gateway.adapters.builtin.openai_chat import OpenAIChat\n"
         "class NewNative(OpenAIChat):\n"
-        "    manifest = OpenAIChat.manifest.model_copy(update={'id': 'new-native', 'name': 'New native'})\n"
+        "    manifest = OpenAIChat.manifest.model_copy(update={'id': 'new-native', 'name': 'New native', 'version': '1.0.0'})\n"
     )
     (path.parent / "new_native.py").write_text(source, encoding="utf-8")
     path = seed / BUILTIN_PATHS["provider_templates"] / "manifest.yaml"

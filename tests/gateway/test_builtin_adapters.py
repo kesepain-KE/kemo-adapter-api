@@ -222,6 +222,39 @@ def test_openai_chat_keeps_tool_results_adjacent_when_user_messages_interleave(p
     assert (result[-1].result if stream else result).status == "completed"
 
 
+@pytest.mark.parametrize("has_result", [False, True])
+def test_openai_chat_projects_only_paired_calls_as_native_tools(has_result):
+    items = [{
+        "type": "tool_call", "id": f"call_{name}", "call_id": f"callid_{name}",
+        "name": "lookup", "arguments": {"city": name},
+    } for name in ("first", "pending")]
+    items.append({
+        "type": "message", "id": "msg_update", "role": "user",
+        "content": [{"type": "text", "text": "tool still pending"}],
+    })
+    if has_result:
+        items.append({
+            "type": "tool_result", "id": "result_first", "call_id": "callid_first",
+            "name": "lookup", "content": [{"type": "text", "text": "first receipt"}],
+        })
+    request = chat_request(tools=[TOOL], input=items)
+
+    def handler(http_request):
+        messages = json.loads(http_request.content)["messages"]
+        assert [m["role"] for m in messages if m["role"] != "user"] == (
+            ["system", "assistant", "tool"] if has_result else ["system"]
+        )
+        if has_result:
+            assert [c["id"] for c in messages[1]["tool_calls"]] == ["callid_first"]
+            assert messages[2]["tool_call_id"] == "callid_first"
+        updates = [block["text"] for m in messages if m["role"] == "user" for block in m["content"]]
+        assert "tool still pending" in updates
+        assert any("callid_pending" in text for text in updates)
+        return sse({"choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": "stop"}]})
+
+    assert invoke(OpenAIChat, handler, request, stream=True)[-1].result.status == "completed"
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("reasoning", [
     None, {"enabled": False}, {"enabled": True, "effort": "max"},
