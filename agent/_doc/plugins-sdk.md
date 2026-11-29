@@ -147,4 +147,4 @@ Codex 示例由管理员指定原生二进制、CODEX_HOME 和模型，不导入
 
 调用参数以本机 codex exec --help 为准，包括 --json、--ephemeral、--ignore-user-config、--ignore-rules、--skip-git-repo-check、--sandbox read-only；关闭 shell/unified_exec/多智能体/MCP/Web 搜索和环境继承。Prompt 从 stdin 传递，Windows 原生 exe 直接启动，不拼 shell。只取 agent_message 及 turn.completed.usage，私有进度和工具日志丢弃。
 
-清单版本为 1，运行协议 kemo-plugin-rpc-v1，框架仍 2.0.0。未知版本拒绝；更新验证成功才切换新请求，失败保留旧 Provider。
+清单版本为 1，运行协议 kemo-plugin-rpc-v1，框架为 2.1.0。未知版本拒绝；更新验证成功才切换新请求，失败保留旧 Provider。

@@ -18,7 +18,7 @@
 
 除 `openai-video` 外均提供同名内置模板，模板没有预填模型 ID。它们是连接参考，`verification: declared`，不能证明账号权限或特定模型可用。`openai-video` 表示兼容该任务协议的服务；不能仅凭协议名称推断某个官方视频服务仍可用，需填写用户实际使用的服务地址与模型。
 
-音频与视频理解还可使用普通 `gemini`，音频和文件输入可使用 `openai-chat`；`openai-responses` 现在也支持 `input_file`。这些是输入能力，不能因此声明语音或视频输出。
+普通 `gemini` 支持音频与视频理解；`openai-chat` 可向支持对应格式的上游传入音频、视频（`video_url`）和文件；`openai-responses` 支持 `input_file`。具体模型是否支持须分别验证，输入能力不能作为声明语音或视频输出的依据。
 
 所有协议沿用网关的凭据池、标准鉴权、代理、私网许可、用量与调用记录。用户手动输入模型 ID 后可以直接登记和探测，不要求它已出现在上游目录中。
 
@@ -76,6 +76,8 @@
 `openai-speech` 支持 WAV、MP3、FLAC、Opus。`voice: default` 使用上游 Profile.voice，未配置时使用协议默认音色；显式声音名由真实模型决定。PCM、AAC 当前不在此适配器可验证的输出格式内。`gemini-speech` 将原生单声道 16 位 PCM 包装为 WAV，保留采样率，不转码。
 
 转写和语音转语音时先上传音频到 `/assets`，在 message.content 中增加 `{"type":"audio","asset_id":"<上传所得 ID>","mime_type":"audio/wav"}`。转写使用 `metadata.capability: audio_transcription` 与 `output.modalities: ["text"]`，一次一个音频。语音对话输入目前为 WAV、MP3，使用 `speech_to_speech` 和音频输出。
+
+视频理解时先上传视频 Asset，在 `message.content` 中附上 `{"type":"video","asset_id":"<上传所得 ID>","mime_type":"video/mp4"}`，使用 `metadata.capability: video_understanding`，输出文本。
 
 视频生成使用 `metadata.capability: video_generation`、`output.modalities: ["video"]`、`output.video: {"format":"mp4","duration_seconds":4}`。`openai-video` 支持此协议的 4/8/12 秒档位，Profile.size 设置宽高；`gemini-video` 将整数秒数交给实际模型校验，Profile.aspect_ratio 为 `16:9/9:16`。可选的一个参考图片通过图片 Asset 输入，是否可用须另行验证。Profile.poll_interval 为 0.1 至 30 秒，默认 2 秒。视频调用在网关执行超时范围内轮询，不是可跨网关重启恢复的任务队列。
 
