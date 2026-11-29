@@ -38,7 +38,7 @@ from core.retrieval_executor import RetrievalExecutor
 from core.runtime_state import GatewayRuntimeState
 from core.stores import SQLiteExecutionStore
 from storage.statistics import StatisticsStore
-from gateway.admin import router as admin_router
+from api.routes.gateway_admin import router as admin_router
 from web.backend.auth_routes import router as auth_router
 from web.backend.router import router as operations_router
 from web.backend.auth_service import WebAuthService
