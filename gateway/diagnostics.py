@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from calendar import monthrange
+from copy import deepcopy
 from datetime import datetime, time, timedelta, timezone
 from functools import lru_cache
+import re
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -18,6 +20,34 @@ _USAGE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 def _usage(body):
     # Cache immutable serialized evidence, not totals: updated evidence gets a new key.
     return yaml.load(body, Loader=_USAGE_LOADER)
+
+
+_USAGE_LINES = re.compile(
+    r"^(cached_input_tokens|input_tokens|output_tokens|total_tokens):([^\n]*)$"
+    r"|^(?=\S)(?![a-z_][a-z0-9_]*:(?: |$)|- )",
+    re.MULTILINE,
+)
+_USAGE_COUNT = re.compile(r" (?:0|[1-9][0-9]*)")
+
+
+def _usage_scalars(body):
+    if not body:
+        return {}
+    # Metering dumps a block mapping with plain keys and decimal integers or null.
+    fields = _USAGE_LINES.findall(body)
+    if len(fields) != 4:
+        return _usage(body)
+    values = {}
+    for name, value in fields:
+        if not name or name in values:
+            return _usage(body)
+        if value == " null":
+            values[name] = None
+        elif _USAGE_COUNT.fullmatch(value):
+            values[name] = int(value)
+        else:
+            return _usage(body)
+    return values
 
 
 def new_metrics():
@@ -75,6 +105,17 @@ def finish(metrics, display_currency=None):
     return result
 
 
+def _overview_window(db, start, end):
+    # Both seeks use attempts_time. A moving clock only invalidates the
+    # estimate when it changes which rows are inside the window.
+    version, first, last = db.execute("""SELECT
+        (SELECT data_version FROM pragma_data_version),
+        (SELECT started_at FROM attempts WHERE started_at>=? ORDER BY started_at LIMIT 1),
+        (SELECT started_at FROM attempts WHERE started_at<=? ORDER BY started_at DESC LIMIT 1)
+    """, (start, end)).fetchone()
+    return (db, db.total_changes, version), first, last
+
+
 def usage_overview(store, period, timezone_name, *, now=None, display_currency="USD"):
     now = now or datetime.now(timezone.utc)
     local = now.astimezone(ZoneInfo(timezone_name))
@@ -84,27 +125,41 @@ def usage_overview(store, period, timezone_name, *, now=None, display_currency="
         start = now - timedelta(hours=24)
     else:
         start = now - timedelta(days=int(period[:-1])) if period != "all" else None
+    header = {
+        "period": period, "timezone": timezone_name,
+        "start": start.isoformat() if start is not None else None, "end": now.isoformat(),
+    }
+    since = start.astimezone(timezone.utc).isoformat() if start is not None else None
+    until = now.astimezone(timezone.utc).isoformat()
     clauses = ["(a.log_type='request' OR a.log_type IS NULL)", "a.started_at<=?"]
-    params = [now.astimezone(timezone.utc).isoformat()]
-    if start is not None:
+    params = [until]
+    if since is not None:
         clauses.append("a.started_at>=?")
-        params.append(start.astimezone(timezone.utc).isoformat())
+        params.append(since)
     query = f"""SELECT a.deployment_id,a.upstream_id,a.upstream_name,a.model,a.key_id,a.key_name,a.status,
         a.latency_ms,a.first_token_ms,u.body AS usage,u.source,c.cost,c.currency
         FROM attempts a LEFT JOIN usage_evidence u USING(request_id,attempt_no)
         LEFT JOIN cost_records c USING(request_id,attempt_no) WHERE {' AND '.join(clauses)}
-        ORDER BY a.started_at"""
+        ORDER BY a.started_at, a.rowid"""
+    with store._lock:
+        db = store._db
+        key = None
+        if not db.in_transaction:
+            version, first, last = _overview_window(db, since, until)
+            key = (version, period, timezone_name, display_currency, first, last)
+            cached = getattr(store, "_last_usage_overview", None)
+            if cached is not None and cached[0] == key:
+                return {**header, **deepcopy(cached[1])}
+        providers = db.execute("SELECT id,body FROM upstreams").fetchall()
+        keys = db.execute("SELECT id,body FROM downstream_keys").fetchall()
+        rows = db.execute(query, params).fetchall()
     total = new_metrics()
     groups = {"provider": {}, "model": {}, "key": {}}
     deployments = set()
-    with store._lock:
-        providers = store._db.execute("SELECT id,body FROM upstreams").fetchall()
-        keys = store._db.execute("SELECT id,body FROM downstream_keys").fetchall()
-        rows = store._db.execute(query, params).fetchall()
     provider_names = {row["id"]: yaml.safe_load(row["body"])["name"] for row in providers}
     key_names = {row["id"]: yaml.safe_load(row["body"]).get("name") for row in keys}
     for row in rows:
-        usage = _usage(row["usage"]) if row["usage"] else {}
+        usage = _usage_scalars(row["usage"])
         accumulate(total, row, usage)
         deployments.add(row["deployment_id"])
         for dimension, identity, name in (
@@ -112,17 +167,23 @@ def usage_overview(store, period, timezone_name, *, now=None, display_currency="
             ("model", row["model"], row["model"]),
             ("key", row["key_id"] or "/unattributed", row["key_name"] or key_names.get(row["key_id"])),
         ):
-            group = groups[dimension].setdefault(identity, {"id": identity, "name": name, **new_metrics()})
+            group = groups[dimension].get(identity)
+            if group is None:
+                group = groups[dimension][identity] = {"id": identity, **new_metrics()}
             group["name"] = name
             accumulate(group, row, usage)
-    return {
-        "period": period, "timezone": timezone_name,
-        "start": start.isoformat() if start is not None else None, "end": now.isoformat(),
+    result = {
         "summary": {**finish(total, display_currency), "upstream_count": len(groups["provider"]), "deployment_count": len(deployments)},
         "rankings": {dimension: sorted((finish(group, display_currency) for group in values.values()),
                                       key=lambda item: (-item["calls"], item["id"]))
                      for dimension, values in groups.items()},
     }
+    if key is not None:
+        with store._lock:
+            current = (store._db, db.total_changes, db.execute("PRAGMA data_version").fetchone()[0])
+            if not db.in_transaction and current == version:
+                store._last_usage_overview = key, deepcopy(result)
+    return {**header, **result}
 
 
 def request_activity(store, period, timezone_name, *, granularity="day", day=None, now=None):
@@ -160,7 +221,7 @@ def request_activity(store, period, timezone_name, *, granularity="day", day=Non
     for row in rows:
         at = datetime.fromisoformat(row["started_at"]).astimezone(zone)
         bucket = (at.date().isoformat(), at.hour if granularity == "hour" else None)
-        usage = _usage(row["usage"]) if row["usage"] else {}
+        usage = _usage_scalars(row["usage"])
         accumulate(buckets[bucket], row, usage)
     return {
         "period": period, "granularity": granularity, "timezone": timezone_name, "today": today.isoformat(),

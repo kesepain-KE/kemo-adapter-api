@@ -27,6 +27,10 @@ from gateway.transport import upstream_error
 from gateway.tracing import document
 
 
+# Some providers count reasoning and the visible answer against the same budget.
+_ANSWER_PROBE_MAX_OUTPUT_TOKENS = 2048
+
+
 def response_text(result):
     return "\n".join(
         block["text"] for item in result.output if item["type"] == "message"
@@ -227,8 +231,10 @@ class ModelProbe:
                         return False
                 return True
             return await self.call(self.primary_check, request, accept=confirmed)
-        return await self.call("text", self.request(),
-                               accept=lambda value: value.status == "completed" and bool(response_text(value)))
+        return await self.call(
+            "text", self.request(generation={"max_output_tokens": _ANSWER_PROBE_MAX_OUTPUT_TOKENS}),
+            accept=lambda value: value.status == "completed" and bool(response_text(value)),
+        )
 
     async def sample_block(self, modality):
         root = Path(__file__).with_name("probe_samples")
@@ -443,7 +449,8 @@ class ModelProbe:
         sample, block = await self.sample_block(modality)
         operation = sample.get("operation")
         document = self.request(
-            sample["prompt"], metadata={"capability": operation} if operation else {},
+            sample["prompt"], generation={"max_output_tokens": _ANSWER_PROBE_MAX_OUTPUT_TOKENS},
+            metadata={"capability": operation} if operation else {},
         ).model_dump(mode="json")
         document["input"][0]["content"].append(block)
         result = await self.call(

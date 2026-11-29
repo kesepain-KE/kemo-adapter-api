@@ -2,22 +2,27 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import fields
 import hashlib
 import io
 import json
+import os
 from pathlib import Path, PurePosixPath
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
+from urllib.parse import unquote, unquote_plus
+from uuid import uuid4
 import zipfile
 
 import jsonschema
 
-from core.yaml_config import read_yaml
+from core.yaml_config import MAX_CONFIG_BYTES, parse_yaml, read_yaml
 from core.assets import AssetStore, AssetStoreFailure
-from core.models import ErrorObject, Usage
+from core.models import ErrorCode, ErrorObject, Usage
 from core.provider_contract import (
     ProviderEmbedding, ProviderEmbeddingResult, ProviderEvent, ProviderEventKind,
     ProviderException, ProviderResult, ProviderRerankItem, ProviderRerankResult,
@@ -31,6 +36,7 @@ from gateway.tracing import redact_secrets
 
 
 KINDS = {"protocol_adapters", "provider_templates"}
+WORKER_CONTRACT_VERSION = "2.0"
 
 
 class TemplateDefinition(Document):
@@ -57,18 +63,23 @@ class TemplateManifest(Document):
     verification: Literal["declared", "verified"] = "declared"
 
 
-def extension_digest(path: Path, kind: str) -> str:
+def extension_digest(path: Path, kind: str, *, contents=None) -> str:
     digest = hashlib.sha256()
     for name in ("manifest.yaml", "adapter.py" if kind == "protocol_adapters" else "template.yaml"):
         digest.update(name.encode())
-        digest.update((path / name).read_bytes())
+        digest.update((path / name).read_bytes() if contents is None else contents[name])
     return digest.hexdigest()
 
 
-def read_manifest(path: Path, kind: str):
+def read_manifest(path: Path, kind: str, *, manifest_bytes=None):
     if kind not in KINDS:
         raise ValueError("扩展类型无效")
-    value = read_yaml(path / "manifest.yaml")
+    if manifest_bytes is None:
+        value = read_yaml(path / "manifest.yaml")
+    else:
+        if len(manifest_bytes) > MAX_CONFIG_BYTES:
+            raise ValueError(f"Configuration exceeds {MAX_CONFIG_BYTES} bytes: manifest.yaml")
+        value = parse_yaml(manifest_bytes.decode("utf-8-sig"))
     if kind == "protocol_adapters":
         manifest = AdapterManifest.model_validate({**value, "builtin": False})
         if manifest.contract_version != "1.0":
@@ -163,39 +174,40 @@ def install(root: Path, kind: str, content: bytes, *, reserved_ids=(), active_id
     return adapter_id
 
 
-class WorkerAdapter:
+class WorkerProcess:
     def __init__(self, manifest, process):
-        self.manifest, self.process = manifest, process
+        self.manifest, self.process = manifest.model_dump(mode="json"), process
+        self.digest = None
+        self.scopes = set()
+        self.borrowable = True
+        self._close_task = None
+        self._kill_sent = False
         self._lock = asyncio.Lock()
         self._counter = 0
         self._pending = {}
         self._secrets = set()
         self.logs = deque(maxlen=200)
+        self._log(f"启动 pid={process.pid} adapter={manifest.id}")
         self._reader_task = asyncio.create_task(self._read())
         self._log_task = asyncio.create_task(self._read_logs())
+        self._exit_task = asyncio.create_task(self._wait_for_exit())
 
-    @classmethod
-    async def start(cls, path, manifest):
-        source_root = Path(__file__).resolve().parents[1]
-        process = await asyncio.create_subprocess_exec(
-            sys.executable, "-I", "-B", str(Path(__file__).with_name("extension_worker.py")),
-            str(source_root), str(path), stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            limit=2 * 1024 * 1024,
-        )
-        adapter = cls(manifest, process)
-        try:
-            async with asyncio.timeout(15):
-                async for result in adapter._rpc("initialize", {}):
-                    if result.get("contract_version") != "1.0":
-                        raise ValueError("扩展握手失败")
-        except BaseException:
-            await adapter.close()
-            raise
-        return adapter
+    @property
+    def alive(self):
+        return self._close_task is None and self.process.returncode is None and not self._reader_task.done()
 
     def _redact(self, value):
         return redact_secrets(value, self._secrets)
+
+    def _log(self, message):
+        stamp = time.strftime("%m-%d %H:%M:%S")
+        self.logs.append(self._redact(f"{stamp} {message}")[:8192])
+
+    def _log_field(self, value):
+        forms = tuple(text.casefold() for text in (value, unquote(value), unquote_plus(value)))
+        if any(secret and any(secret.casefold() in text for text in forms) for secret in self._secrets):
+            return "[REDACTED]"
+        return " ".join(value.splitlines())
 
     async def _read_logs(self):
         buffer = ""
@@ -255,16 +267,39 @@ class WorkerAdapter:
             except (BrokenPipeError, ConnectionError):
                 raise self._worker_error("ADAPTER_WORKER_EXITED") from None
 
-    async def _rpc(self, method, params):
+    @staticmethod
+    def _result_code(result, kind=None):
+        value = result.get("result") if kind is not None else result
+        error, status = result.get("error"), None
+        if isinstance(value, dict):
+            error = error or value.get("error")
+            status = value.get("status")
+        if isinstance(error, dict):
+            with suppress(ValueError):
+                return ErrorCode(error.get("code"))
+        if kind == ProviderEventKind.CANCELLED or status == "cancelled":
+            return "ADAPTER_RPC_CANCELLED"
+        if kind in (ProviderEventKind.FAILED, ProviderEventKind.ERROR) or status == "failed":
+            return "PROVIDER_BAD_RESPONSE"
+        return None
+
+    async def rpc(self, scope, method, params):
         self._counter += 1
         identity = self._counter
         queue = self._pending[identity] = asyncio.Queue(maxsize=128)
         self._secrets.update(params.get("credential_secrets", ()))
-        completed = False
+        started = None
+        if method in {"execute", "stream", "embed", "rerank", "discover", "describe_model"}:
+            started = time.monotonic()
+            model = params.get("model")
+            suffix = f" model={self._log_field(model)}" if isinstance(model, str) and model else ""
+            self._log(f"调用 {method}{suffix}")
+        completed = stream_finished = False
+        code = None
         try:
-            if self._reader_task.done():
+            if not self.alive:
                 raise self._worker_error("ADAPTER_WORKER_EXITED")
-            await self._send({"id": identity, "method": method, "params": params})
+            await self._send({"id": identity, "scope": scope, "method": method, "params": params})
             while True:
                 value = await queue.get()
                 if isinstance(value, Exception):
@@ -279,10 +314,28 @@ class WorkerAdapter:
                 if value.get("done"):
                     completed = True
                     return
-                yield value["result"]
+                result = value["result"]
+                if isinstance(result, dict):
+                    if method == "execute":
+                        code = self._result_code(result)
+                    elif method == "stream" and (kind := result.get("kind")) in (
+                        ProviderEventKind.COMPLETED, ProviderEventKind.INCOMPLETE, ProviderEventKind.FAILED,
+                        ProviderEventKind.CANCELLED, ProviderEventKind.ERROR,
+                    ):
+                        stream_finished = True
+                        code = self._result_code(result, kind)
+                yield result
+        except ProviderException as exc:
+            code = exc.error.code
+            raise
+        except (asyncio.CancelledError, GeneratorExit):
+            if not stream_finished:
+                code = "ADAPTER_RPC_CANCELLED"
+            raise
         finally:
             try:
-                if not completed and self.process.returncode is None:
+                # Control timeouts must never kill a worker still serving the published scope.
+                if not completed and self.process.returncode is None and method not in {"initialize", "closeScope"}:
                     await self._send({"method": "$/cancelRequest", "params": {"id": identity}})
                     # A media worker may still have an open temporary file.
                     # Wait for cancellation to release it before directory cleanup.
@@ -296,6 +349,133 @@ class WorkerAdapter:
                         await self.close()
             finally:
                 self._pending.pop(identity, None)
+                if started is not None:
+                    elapsed = round((time.monotonic() - started) * 1000)
+                    if code is None and (completed or stream_finished):
+                        self._log(f"完成 {method} {elapsed}ms ok")
+                    else:
+                        failure = self._log_field(code or "ADAPTER_RPC_INTERRUPTED")
+                        self._log(f"失败 {method} {elapsed}ms {failure}")
+
+    def begin_close(self):
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close())
+        return self._close_task
+
+    async def close(self):
+        await asyncio.shield(self.begin_close())
+
+    async def _wait_for_exit(self):
+        code = await self.process.wait()
+        reason = " 主动终止" if self._kill_sent else " 异常退出" if code else ""
+        self._log(f"进程退出 code={code}{reason}")
+
+    async def _close(self):
+        if self.process.returncode is None:
+            with suppress(ProcessLookupError):
+                self.process.kill()
+                self._kill_sent = True
+        await self._exit_task
+        self._reader_task.cancel()
+        self._log_task.cancel()
+        await asyncio.gather(self._reader_task, self._log_task, return_exceptions=True)
+
+
+class WorkerAdapter:
+    def __init__(self, manifest, worker):
+        self.manifest, self.worker = manifest, worker
+        self.scope = uuid4().hex
+        worker.scopes.add(self.scope)
+        worker._log(f"scope 创建 {self.scope[:8]}")
+
+    @classmethod
+    async def start(cls, path, manifest):
+        source_root = Path(__file__).resolve().parents[1]
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-B", str(Path(__file__).with_name("extension_worker.py")),
+            str(source_root), str(path), stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            limit=2 * 1024 * 1024,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        worker = None
+        try:
+            worker = WorkerProcess(manifest, process)
+            return await cls(manifest, worker).initialize()
+        except BaseException as exc:
+            try:
+                if worker is None:
+                    if process.returncode is None:
+                        process.kill()
+                    await process.wait()
+                else:
+                    await worker.close()
+            except Exception as failure:
+                exc.add_note(f"扩展启动失败后的进程回收出错：{type(failure).__name__}")
+            raise
+
+    @classmethod
+    def bind(cls, previous, manifest):
+        """Reserve the binding synchronously; initialize it alongside new workers."""
+        return cls(manifest, previous.worker)
+
+    async def initialize(self):
+        async with asyncio.timeout(15):
+            result = await self._call("initialize", {})
+        if result.get("contract_version") != WORKER_CONTRACT_VERSION or result.get("scope") != self.scope:
+            raise ValueError("扩展 worker 握手协议不兼容")
+        if result["manifest"] != self.worker.manifest:
+            raise ValueError("扩展握手清单不一致")
+        if self.worker.digest is None:
+            self.worker.digest = result["digest"]
+        elif result["digest"] != self.worker.digest:
+            raise ValueError("扩展握手摘要不一致")
+        self.worker._log(f"握手成功 contract={WORKER_CONTRACT_VERSION} digest={result['digest'][:12]}")
+        return self
+
+    def can_reuse(self, digest, manifest):
+        worker = self.worker
+        return (self.scope in worker.scopes and worker.alive and worker.borrowable
+                and bool(digest) and worker.digest == digest and worker.manifest == manifest.model_dump(mode="json"))
+
+    @property
+    def process(self):
+        return self.worker.process
+
+    @property
+    def logs(self):
+        return self.worker.logs
+
+    def _redact(self, value):
+        return self.worker._redact(value)
+
+    def _rpc(self, method, params):
+        return self.worker.rpc(self.scope, method, params)
+
+    async def release(self):
+        worker = self.worker
+        if self.scope not in worker.scopes:
+            return
+        worker.scopes.remove(self.scope)
+        if not worker.scopes:
+            closing = worker.begin_close()
+            await asyncio.shield(closing)
+            worker._log(f"scope 关闭 {self.scope[:8]}（进程退出）")
+        elif worker.alive:
+            try:
+                async with asyncio.timeout(3):
+                    result = await self._call("closeScope", {})
+                    if result.get("scope") != self.scope:
+                        raise ValueError("扩展作用域关闭回执不一致")
+            except (ProviderException, ValueError, TimeoutError, asyncio.CancelledError) as exc:
+                worker.borrowable = False
+                worker._log(f"关闭扩展作用域未确认，进程不再复用：{type(exc).__name__}")
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+            else:
+                worker._log(f"scope 关闭 {self.scope[:8]}")
+
+    close = release
 
     def _params(self, request, context, model, upstream, headers):
         return {"request": request.model_dump(mode="json", by_alias=True),
@@ -312,7 +492,12 @@ class WorkerAdapter:
             return
         resolved = {}
         for item in request.model_dump(mode="json").get("input", []):
-            for block in item.get("content", []):
+            # 只有 message / tool_result 的 content 是块列表；reasoning 的是字符串，
+            # tool_call 的是 None。直接遍历会拿单个字符/None 去 .get() 而崩。
+            content = item.get("content")
+            if not isinstance(content, list):
+                continue
+            for block in content:
                 source = block.get("source") or {}
                 identity = block.get("asset_id") or (
                     source.get("uri") if source.get("kind") == "object_store" else None
@@ -348,7 +533,7 @@ class WorkerAdapter:
                                 metadata={**asset.descriptor.metadata, "request_id": context.request_id},
                             )
                         except (AssetStoreFailure, ValueError, OSError):
-                            raise self._worker_error("ADAPTER_INVALID_OUTPUT_ASSET") from None
+                            raise self.worker._worker_error("ADAPTER_INVALID_OUTPUT_ASSET") from None
                     descriptor = imported[identity]
                     value = {**value, "asset_id": descriptor.id, "mime_type": descriptor.mime_type,
                              "checksum_sha256": descriptor.checksum_sha256}
@@ -363,7 +548,7 @@ class WorkerAdapter:
     async def _call(self, method, params):
         values = [value async for value in self._rpc(method, params)]
         if len(values) != 1:
-            raise self._worker_error("ADAPTER_WORKER_INVALID_RESULT")
+            raise self.worker._worker_error("ADAPTER_WORKER_INVALID_RESULT")
         return values[0]
 
     @staticmethod
@@ -413,11 +598,3 @@ class WorkerAdapter:
 
     async def describe_model(self, upstream, model, headers):
         return await self._call("describe_model", {"upstream": upstream, "model": model, **self._auth_params(headers)})
-
-    async def close(self):
-        if self.process.returncode is None:
-            self.process.kill()
-        await self.process.wait()
-        self._reader_task.cancel()
-        self._log_task.cancel()
-        await asyncio.gather(self._reader_task, self._log_task, return_exceptions=True)

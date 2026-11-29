@@ -15,6 +15,7 @@ import jsonschema
 
 from core.models import ModelCapabilities, Usage
 from core.provider_contract import ProviderEventKind as Kind, ProviderException
+from core.terminal_logs import redact as redact_log_text
 from gateway.adapters.builtin.common import unsupported
 from gateway.domain import Catalog, CatalogValidationError, Upstream
 from gateway.auth import RequestHeaders
@@ -26,7 +27,7 @@ from gateway.metering import Metering
 from gateway.security import SecretVault
 from gateway.store import Store, RevisionConflict, revision
 from gateway.transport import Transport, upstream_error
-from gateway.tracing import current_trace, document
+from gateway.tracing import current_trace, document, redact_secrets
 from gateway.store import utc_now
 from gateway.resources import SOURCE_ROOT, builtin_templates, inventory, load_builtin_adapters, resource_stamp
 
@@ -37,6 +38,14 @@ BUILTINS = load_builtin_adapters()
 def adapter_modalities(adapter):
     """Media that the adapter can actually encode/decode, independent of a model."""
     return adapter.manifest.media.model_dump(mode="json")
+
+
+def _adapter_bad_result(exc=None, *, secrets=(), retryable=None):
+    error = upstream_error(code="ADAPTER_BAD_RESULT", retryable=retryable).error
+    if exc is not None:
+        message = redact_secrets(str(exc), secrets)
+        error.details.update(exception=type(exc).__name__, exception_message=redact_log_text(message)[:500])
+    return error
 
 
 def freeze(value):
@@ -333,8 +342,8 @@ class Router:
                 except asyncio.CancelledError:
                     cancelled = True
                     raise
-                except Exception:
-                    error = upstream_error(code="ADAPTER_BAD_RESULT", retryable=False).error
+                except Exception as exc:
+                    error = _adapter_bad_result(exc, secrets=started.secrets, retryable=False)
                     raise ProviderException(error) from None
                 finally:
                     self.metering.finish(context, no, started, deployment, usage, error=error, cancelled=cancelled,
@@ -395,15 +404,15 @@ class Router:
             except asyncio.CancelledError:
                 cancelled = True
                 raise
-            except Exception:
-                error = upstream_error(code="ADAPTER_BAD_RESULT").error
+            except Exception as exc:
+                error = _adapter_bad_result(exc, secrets=started.secrets)
                 raise ProviderException(error) from None
             finally:
                 if not finished:
                     # Cancellation can arrive while the executor consumes a yielded event.
                     cancelled = cancelled or asyncio.current_task().cancelling() > 0
                     if error is None and not cancelled:
-                        error = upstream_error(code="ADAPTER_BAD_RESULT").error
+                        error = _adapter_bad_result()
                     self.metering.finish(context, 1, started, deployment, usage, error=error, cancelled=cancelled,
                                          upstream=upstream)
         finally:
@@ -412,6 +421,28 @@ class Router:
     def health(self):
         now = time.monotonic()
         return {identity: max(0, round(until - now)) for identity, until in self._cooldown.items() if until > now}
+
+
+async def _settle(*operations):
+    group = asyncio.gather(*operations, return_exceptions=True)
+    cancelled = None
+    # Cancellation of a publish must not interrupt process creation or cleanup.
+    while not group.done():
+        try:
+            await asyncio.shield(group)
+        except asyncio.CancelledError as exc:
+            if cancelled is None:
+                cancelled = exc
+    return group.result(), cancelled
+
+
+async def _discard(failure, *closes):
+    results, cancelled = await _settle(*closes)
+    for result in results:
+        if isinstance(result, BaseException):
+            failure.add_note(f"候选目录资源回收失败：{type(result).__name__}")
+    if cancelled is not None and not isinstance(failure, asyncio.CancelledError):
+        raise cancelled
 
 
 class RuntimeRegistry:
@@ -438,10 +469,69 @@ class RuntimeRegistry:
         self.resource_stamp = resource_stamp(SOURCE_ROOT)
         self.resource_update_plan = None
 
-    async def build(self, catalog: Catalog):
+    def _resources_unchanged(self):
+        try:
+            return resource_stamp(SOURCE_ROOT) == self.resource_stamp
+        except OSError:
+            return False
+
+    def _worker_busy(self, worker, previous):
+        return any(isinstance(generation, Generation) and self._references.get(id(generation), 0) > 0
+                   and any(isinstance(adapter, WorkerAdapter) and adapter.worker is worker
+                           for adapter in generation.adapters.values())
+                   for generation in (previous, *self._retired.values()))
+
+    async def _load_workers(self, specs, adapters, previous):
+        borrowed = set()
+        if previous is not None and self._resources_unchanged():
+            for identity, (state, _, manifest) in specs.items():
+                adapter = previous.adapters.get(identity)
+                if (isinstance(adapter, WorkerAdapter) and adapter.can_reuse(state.digest, manifest)
+                        and not self._worker_busy(adapter.worker, previous)):
+                    adapters[identity] = WorkerAdapter.bind(adapter, manifest)
+                    borrowed.add(identity)
+
+        async def prepare(identity):
+            adapter = adapters.get(identity)
+            if identity in borrowed:
+                return await adapter.initialize()
+            if adapter is not None:
+                await adapter.release()
+            _, path, manifest = specs[identity]
+            return await WorkerAdapter.start(path, manifest)
+
+        pending = list(specs)
+        while pending:
+            results, failure = await _settle(*(prepare(identity) for identity in pending))
+            for identity, result in zip(pending, results):
+                if isinstance(result, BaseException):
+                    if failure is None:
+                        failure = result
+                else:
+                    adapters[identity] = result
+                    state, _, _ = specs[identity]
+                    if not state.digest:
+                        result.worker.borrowable = False
+                    elif result.worker.digest != state.digest and failure is None:
+                        failure = CatalogValidationError("扩展文件在握手期间发生变化")
+            if failure is not None:
+                raise failure
+            if not borrowed:
+                break
+            # Route acquisition does not take the publish lock. Retry only the borrowed
+            # processes that lost eligibility while the candidate was awaiting startup.
+            unchanged = self._resources_unchanged()
+            pending = [identity for identity, (state, _, manifest) in specs.items() if identity in borrowed and (
+                not unchanged or not adapters[identity].can_reuse(state.digest, manifest)
+                or self._worker_busy(adapters[identity].worker, previous)
+            )]
+            borrowed.difference_update(pending)
+
+    async def build(self, catalog: Catalog, *, previous=None):
         transport = self.transport_factory()
         adapters = {cls.manifest.id: cls(transport) for cls in BUILTINS}
         templates = {}
+        specs = {}
         try:
             templates.update({identity: json.dumps(value) for identity, value in self.builtin_templates.items()})
             for state in catalog.extensions:
@@ -457,9 +547,11 @@ class RuntimeRegistry:
                 if state.kind == "protocol_adapters":
                     if manifest.id in adapters:
                         raise CatalogValidationError("扩展不能覆盖内置适配器")
-                    adapters[state.id] = await WorkerAdapter.start(path, manifest)
+                    specs[state.id] = state, path, manifest
                 else:
                     templates[state.id] = json.dumps(manifest)
+            if specs:
+                await self._load_workers(specs, adapters, previous)
             for template in templates.values():
                 definition = json.loads(template)["template"]
                 adapter = adapters.get(definition["adapter_id"])
@@ -515,11 +607,9 @@ class RuntimeRegistry:
             routes = {m.id: ModelRoute(self, generation, m.id) for m in catalog.models if m.enabled}
             object.__setattr__(generation, "routes", MappingProxyType(routes))
             return generation
-        except BaseException:
-            for adapter in adapters.values():
-                if isinstance(adapter, WorkerAdapter):
-                    await adapter.close()
-            await transport.close()
+        except BaseException as exc:
+            closes = [adapter.release() for adapter in adapters.values() if isinstance(adapter, WorkerAdapter)]
+            await _discard(exc, *closes, transport.close())
             raise
 
     @staticmethod
@@ -579,14 +669,14 @@ class RuntimeRegistry:
         async with self._lock:
             if self.current.revision != expected:
                 raise RevisionConflict("目录已更新，请刷新后重试")
-            candidate = await self.build(catalog)
+            candidate = await self.build(catalog, previous=self.current)
             try:
                 reserved = {identity for package in self._external.values() for identity in (*package.models, package.provider_id)}
                 if set(candidate.routes).intersection(reserved):
                     raise CatalogValidationError("公开模型 ID 与高级插件模型冲突")
                 self.store.save(catalog, expected, actor, model_renames=model_renames)
-            except BaseException:
-                await self._close_generation(candidate)
+            except BaseException as exc:
+                await _discard(exc, self._close_generation(candidate))
                 raise
             previous, self.current = self.current, candidate
             self._retired[id(previous)] = previous
@@ -665,10 +755,13 @@ class RuntimeRegistry:
         if not isinstance(generation, Generation):
             await generation.close()
             return
-        for adapter in generation.adapters.values():
-            if isinstance(adapter, WorkerAdapter):
-                await adapter.close()
-        await generation.transport.close()
+        releases = [adapter.release() for adapter in generation.adapters.values() if isinstance(adapter, WorkerAdapter)]
+        results, cancelled = await _settle(*releases, generation.transport.close())
+        if cancelled is not None:
+            raise cancelled
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     async def close(self):
         generations = {**self._retired}

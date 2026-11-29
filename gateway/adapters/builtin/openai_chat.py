@@ -28,10 +28,10 @@ class OpenAIChat(DiscoverableAdapter):
     default_reasoning_effort_map = {effort: effort for effort in ("minimal", "low", "medium", "high", "xhigh", "max")}
     endpoint = "/chat/completions"
     manifest = AdapterManifest(
-        id="openai-chat", name="OpenAI Chat Completions", operations=("llm",),
+        id="openai-chat", name="OpenAI Chat Completions", operations=("llm",), version="1.1.0",
         streaming=True, usage_semantics="prompt includes cache; completion includes reasoning",
         endpoints={"llm": "/chat/completions", "discovery": "/models"},
-        media={"input": ("text", "image", "audio", "file")},
+        media={"input": ("text", "image", "audio", "video", "file")},
         multiple_choices=True, structured_output=True,
         reasoning_returns=("none", "content", "auto"),
         reasoning_levels=tuple(default_reasoning_effort_map),
@@ -69,6 +69,7 @@ class OpenAIChat(DiscoverableAdapter):
     def encode(self, request, context, model, upstream, stream=False):
         body = {"model": model, "messages": openai_messages(
             request, context, media_inputs=bool(set(self.manifest.media.input) - {"text", "image"}),
+            chat_video_input="video" in self.manifest.media.input,
         ), "stream": stream}
         for name in ("temperature", "top_p", "stop", "seed", "presence_penalty", "frequency_penalty", "logit_bias"):
             value = getattr(request.generation, name)

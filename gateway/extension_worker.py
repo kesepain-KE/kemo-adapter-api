@@ -28,10 +28,8 @@ async def main():
     # Extension prints cannot inject RPC frames or expose credentials in logs.
     sys.stdout = sys.stderr
     spec = importlib.util.spec_from_file_location("kemo_extension", directory / "adapter.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    transport = Transport()
-    adapter = module.create_adapter(transport)
+    scopes = {}
+    package = None
     def encode(value):
         if isinstance(value, BaseModel):
             return value.model_dump(mode="json", by_alias=True)
@@ -58,23 +56,50 @@ async def main():
             return await self.output.store_output(**values)
 
     async def handle(command):
+        nonlocal package
         identity, method, params = command["id"], command["method"], command["params"]
         try:
+            scope = command["scope"]
             if method == "initialize":
-                from gateway.extensions import read_manifest
-                manifest = read_manifest(directory, "protocol_adapters")
+                from gateway.extensions import WORKER_CONTRACT_VERSION, extension_digest, read_manifest
+                if scope in scopes:
+                    raise ValueError("adapter scope already exists")
+                if package is None:
+                    # Each scope executes the exact code whose bytes were hashed at the first handshake.
+                    contents = {name: (directory / name).read_bytes() for name in ("manifest.yaml", "adapter.py")}
+                    manifest = read_manifest(directory, "protocol_adapters", manifest_bytes=contents["manifest.yaml"])
+                    code = compile(contents["adapter.py"], spec.origin, "exec", dont_inherit=True)
+                    digest = extension_digest(directory, "protocol_adapters", contents=contents)
+                    package = manifest, code, digest
+                manifest, code, digest = package
+                module = importlib.util.module_from_spec(spec)
+                exec(code, module.__dict__)
+                transport = Transport()
                 methods = [{"llm": "execute", "embedding": "embed", "rerank": "rerank"}[op]
                            for op in manifest.operations]
                 if manifest.streaming:
                     methods.append("stream")
                 if manifest.discovery:
                     methods.append("discover")
-                if any(not callable(getattr(adapter, name, None)) for name in methods):
-                    raise ValueError("adapter does not implement its manifest")
-                send(identity, result={"contract_version": "1.0"})
+                try:
+                    adapter = module.create_adapter(transport)
+                    if any(not callable(getattr(adapter, name, None)) for name in methods):
+                        raise ValueError("adapter does not implement its manifest")
+                except BaseException:
+                    await transport.close()
+                    raise
+                scopes[scope] = adapter, transport
+                send(identity, result={"contract_version": WORKER_CONTRACT_VERSION, "scope": scope,
+                                       "digest": digest, "manifest": manifest.model_dump(mode="json")})
+            elif method == "closeScope":
+                entry = scopes.pop(scope, None)
+                if entry is not None:
+                    await entry[1].close()
+                send(identity, result={"scope": scope})
             else:
                 if method not in {"execute", "stream", "embed", "rerank", "discover", "describe_model"}:
                     raise ValueError("unsupported method")
+                adapter = scopes[scope][0]
                 upstream = Upstream.model_validate(params["upstream"])
                 headers = RequestHeaders(params["headers"], query=params.get("credential_query"),
                                          secrets=params.get("credential_secrets", ()))
@@ -131,7 +156,7 @@ async def main():
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
-        await transport.close()
+        await asyncio.gather(*(transport.close() for _, transport in scopes.values()))
 
 
 if __name__ == "__main__":

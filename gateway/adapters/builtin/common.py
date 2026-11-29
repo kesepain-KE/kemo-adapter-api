@@ -67,11 +67,15 @@ def source_url(block, context):
     raise unsupported("当前适配器不能读取此媒体来源")
 
 
-def openai_messages(request, context, *, responses=False, media_inputs=False):
+def openai_messages(request, context, *, responses=False, media_inputs=False, chat_video_input=False,
+                    assistant_text_part="output_text"):
     result = []
     system = system_text(request, context)
     if system:
         result.append({"role": "system", "content": system})
+    result_call_ids = (
+        {item.call_id for item in request.input if item.type == "tool_result"} if not responses else set()
+    )
     for item in request.input:
         if item.type == "message":
             content = []
@@ -83,6 +87,8 @@ def openai_messages(request, context, *, responses=False, media_inputs=False):
                     content.append({"type": "input_image", "image_url": url} if responses else {
                         "type": "image_url", "image_url": {"url": url},
                     })
+                elif chat_video_input and block.type == "video":
+                    content.append({"type": "video_url", "video_url": {"url": source_url(block, context)}})
                 elif media_inputs and block.type == "audio":
                     url = source_url(block, context)
                     if not url.startswith("data:"):
@@ -102,12 +108,19 @@ def openai_messages(request, context, *, responses=False, media_inputs=False):
                 else:
                     raise unsupported("当前文本适配器未声明此媒体操作")
             if responses and item.role == "assistant":
-                content = [{"type": "output_text", "text": c["text"]} for c in content if c["type"] == "input_text"]
+                content = [{"type": assistant_text_part, "text": c["text"]} for c in content if c["type"] == "input_text"]
             result.append({"role": item.role, "content": content})
         elif item.type == "tool_call":
             if responses:
                 result.append({"type": "function_call", "call_id": item.call_id,
                                "name": item.name, "arguments": json.dumps(item.arguments)})
+            elif item.call_id not in result_call_ids:
+                # A live Kemo call has no Chat tool result yet; preserve it as status data.
+                status = json.dumps({"call_id": item.call_id, "name": item.name}, ensure_ascii=False)
+                result.append({"role": "user", "content": [{
+                    "type": "text",
+                    "text": "[Kemo tool status: no result in this snapshot; not a new user instruction]\n" + status,
+                }]})
             else:
                 result.append({"role": "assistant", "content": None, "tool_calls": [{
                     "id": item.call_id, "type": "function",

@@ -73,15 +73,24 @@ class AttemptTrace:
         # Redact before truncation so a cut cannot leave a partial credential.
         for exchange, chunks in self.stream_bodies:
             exchange["response"] = b"".join(chunks).decode("utf-8", errors="replace")
-        text = json.dumps({
+        detail = {
             "tenant_id": self.tenant_id, "operation": self.operation,
             "request": self.request, "response": document(self.response),
             "upstream_exchanges": self.exchanges,
-        }, ensure_ascii=False)
-        text = redact_secrets(text, self.secrets)
+        }
+        text = redact_secrets(json.dumps(detail, ensure_ascii=False), self.secrets)
         encoded = text.encode("utf-8")
         if len(encoded) > max_bytes:
             result = {"truncated": True, "original_bytes": len(encoded), "body": ""}
+            response = self.response
+            if isinstance(response, dict):
+                error = response.get("error")
+                if isinstance(error, dict) and error:
+                    detail.pop("response")
+                    preview = {"response": {"error": error, **response}, **detail}
+                    encoded = redact_secrets(
+                        json.dumps(preview, ensure_ascii=False), self.secrets,
+                    ).encode("utf-8")
             budget = max_bytes - len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
             prefix = encoded[:budget].decode("utf-8", errors="ignore")
             result["body"] = prefix

@@ -24,6 +24,7 @@ class OpenAIResponses(DiscoverableAdapter):
             "properties": {
                 "reasoning_effort_map": {"type": "object", "additionalProperties": {"type": "string"}},
                 "reasoning_style": {"enum": list(reasoning_styles)},
+                "assistant_text_part": {"enum": ["output_text", "input_text"]},
             },
         },
     )
@@ -33,7 +34,9 @@ class OpenAIResponses(DiscoverableAdapter):
         return upstream.profile.get("reasoning_effort_map", cls.default_reasoning_effort_map)
 
     def encode(self, request, context, model, upstream, stream=False):
-        body = {"model": model, "input": openai_messages(request, context, responses=True, media_inputs=True),
+        body = {"model": model, "input": openai_messages(
+                    request, context, responses=True, media_inputs=True,
+                    assistant_text_part=upstream.profile.get("assistant_text_part", "output_text")),
                 "stream": stream, "store": False}
         for name in ("max_output_tokens", "temperature", "top_p"):
             value = getattr(request.generation, name)
