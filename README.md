@@ -3,7 +3,7 @@
 <p align="center"><img src="kemo-adapter-api.png" alt="Kemo Gateway Logo" width="160"></p>
 <p align="center"><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
 <p align="center">
-<img src="https://img.shields.io/badge/gateway-2.0.0-blue" alt="Gateway version 2.0.0">
+<img src="https://img.shields.io/badge/gateway-2.1.0-blue" alt="Gateway version 2.1.0">
 <img src="https://img.shields.io/badge/Kemo%20Protocol-2.0-7c5cff" alt="Kemo Protocol 2.0">
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-green.svg" alt="Apache License 2.0"></a>
 </p>

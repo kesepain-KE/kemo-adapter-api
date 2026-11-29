@@ -1,7 +1,7 @@
 {
   "name": "kemo-gateway-console",
   "private": true,
-  "version": "2.0.0",
+  "version": "2.1.0",
   "packageManager": "pnpm@11.9.0",
   "type": "module",
   "scripts": {
