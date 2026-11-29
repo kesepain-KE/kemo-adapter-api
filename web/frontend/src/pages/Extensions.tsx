@@ -6,6 +6,8 @@ import { Empty, ErrorBar } from '../components/Form'
 import { Select } from '../components/Select'
 import { t } from '../i18n'
 
+const byName = (a: string, b: string) => a.localeCompare(b, 'zh-Hans-CN', { numeric: true })
+
 export default function Extensions({ kind }: { kind: 'protocol_adapters' | 'provider_templates' }) {
   const { data, mutate, refresh } = useConsole()
   const fileInput = useRef<HTMLInputElement>(null)
@@ -18,6 +20,7 @@ export default function Extensions({ kind }: { kind: 'protocol_adapters' | 'prov
   const [updated, setUpdated] = useState(false)
   const adapters = kind === 'protocol_adapters'
   const items = (adapters ? data!.adapters : data!.templates).filter(item => source === 'all' || item.source === source)
+    .sort((a, b) => byName(a.name || a.id || '', b.name || b.id || ''))
   return <div className="page"><PageHeader title={adapters ? '协议适配器' : '提供商模板'}
     actions={<>
       <Select aria-label={t('更新分支')} value={branch} disabled={action.busy}

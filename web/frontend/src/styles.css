@@ -163,6 +163,7 @@ html { font-size: 14.5px; }
 .log-detail-metrics strong { font-size: var(--t-sm); font-weight: 500; overflow-wrap: anywhere; }
 .log-price { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 14px; border-radius: var(--r-sm); background: var(--bg-inset); font-size: var(--t-xs); }
 .log-detail-tabs { flex-shrink: 0; }
+.log-body-actions { justify-content: flex-end; flex-shrink: 0; }
 .log-body { min-height: 180px; max-height: 460px; margin: 0; background: var(--bg-inset); border: 1px solid var(--border-subtle); border-radius: var(--r-sm); flex-shrink: 0; }
 @media(max-width: 760px) {
   .credential-row { flex-wrap: wrap; gap: 12px !important; }

@@ -9,6 +9,8 @@ import { Select } from '../components/Select'
 import { PluginField, PluginFrame } from '../components/PluginConsole'
 import { t } from '../i18n'
 
+const byName = (a: string, b: string) => a.localeCompare(b, 'zh-Hans-CN', { numeric: true })
+
 const states: Record<string, string> = {
   installed: '已安装', ready: '运行中', needs_config: '待配置', needs_auth: '待授权',
   starting: '启动中', degraded: '运行异常', disabled: '已停用', updating: '更新中', failed: '启动失败',
@@ -61,6 +63,7 @@ export default function AdvancedPlugins() {
   const matches = (item: Entity) => (category === 'all' || item.category === category)
     && `${item.name} ${item.id} ${item.summary} ${item.category} ${item.capabilities?.join(' ') || ''} ${item.permissions?.requested?.join(' ') || ''}`.toLowerCase().includes(query.toLowerCase())
   const items: Entity[] = (inventory?.plugins || []).filter((item: Entity) => matches(item) && (status === 'all' || status === item.status))
+    .sort((a: Entity, b: Entity) => byName(a.name || a.id || '', b.name || b.id || ''))
   const selected = inventory?.plugins.find((item: Entity) => item.id === params.get('plugin')) || items[0]
   const mutate = async (identity: string, operation: string, value: Entity = {}) => {
     await api(`/advanced-plugins/${encodeURIComponent(identity)}${operation === 'uninstall' ? '' : '/' + operation}`, {

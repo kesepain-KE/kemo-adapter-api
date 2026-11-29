@@ -9,6 +9,8 @@ import { ModelEditor } from '../components/ModelEditor'
 import { Select } from '../components/Select'
 import { t } from '../i18n'
 
+const byName = (a: string, b: string) => a.localeCompare(b, 'zh-Hans-CN', { numeric: true })
+
 type Tab = 'models' | 'connection' | 'credentials' | 'advanced'
 const tabs = [
   { id: 'models' as Tab, label: '模型', icon: Layers },
@@ -26,6 +28,7 @@ export default function Upstreams() {
     u.name, u.id, u.base_url, u.adapter_id,
     ...data!.deployments.filter(d => d.upstream_id === u.id).map(d => `${d.upstream_model} ${d.public_model}`),
   ].join(' ').toLowerCase().includes(query.toLowerCase()))
+    .sort((a, b) => byName(a.name || '', b.name || ''))
   const active = visible.find(u => u.id === selected) || visible[0]
   return <div className="page upstreams-page">
     <PageHeader title="上游服务"
@@ -209,8 +212,15 @@ function UpstreamEditor({ upstream, onSave, onClose }: {
       </> : tab === 'connection' ? connection : tab === 'credentials' ? credentials : tab === 'advanced' ? <>
         {advanced}
         <div className="provider-danger"><button className="btn btn-danger" disabled={action.busy} onClick={() => {
-          if (window.confirm(t('确认删除此上游？'))) void action.run(async () => {
-            await mutate(`/upstreams/${upstream.id}`, 'DELETE', {}, false, revision); onClose()
+          let message = t('确认删除此上游？')
+          if (deployments.length) {
+            const otherModels = new Set(data!.deployments.filter(d => d.upstream_id !== upstream.id).map(d => d.public_model))
+            const removedModels = new Set(deployments.map(d => d.public_model).filter(model => !otherModels.has(model)))
+            message += `\n${t('删除')}：${t('路由')} ${deployments.length}`
+            if (removedModels.size) message += ` · ${t('公开模型')} ${removedModels.size}`
+          }
+          if (window.confirm(message)) void action.run(async () => {
+            await mutate(`/upstreams/${upstream.id}`, 'DELETE', {}, false, data!.revision); onClose()
           })
         }}><Trash2 size={13} />{t('删除上游')}</button></div>
       </> : <>

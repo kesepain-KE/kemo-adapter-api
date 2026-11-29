@@ -7,6 +7,8 @@ import { Select } from '../components/Select'
 import { Empty, ErrorBar, Field } from '../components/Form'
 import { t } from '../i18n'
 
+const byName = (a: string, b: string) => a.localeCompare(b, 'zh-Hans-CN', { numeric: true })
+
 export default function Keys() {
   const { data, mutate } = useConsole()
   const [draft, setDraft] = useState<Entity | null>(null)
@@ -15,12 +17,13 @@ export default function Keys() {
   const action = useAction()
   const toast = useToast()
   const edit = (name: string, value: any) => setDraft({ ...draft, [name]: value })
+  const keys = [...data!.keys].sort((a, b) => byName(a.name || a.id || '', b.name || b.id || ''))
   return <div className="page"><PageHeader title="下游密钥"
     actions={<button className="btn btn-primary" onClick={() => { setRevision(data!.key_revision); setDraft({ name: '', note: '', allowed_models: null,
       allowed_ops: ['llm', 'embedding', 'rerank'], rpm: 0, tpm: 0, budget: null, currency: 'USD', enabled: true }) }}>{t('创建密钥')}</button>} />
     <ErrorBar error={action.error} />
     <div className="card table-scroll"><table className="model-table"><thead><tr>{['名称', '密钥', '允许模型', '额度', '状态', '操作'].map(l => <th key={l}>{t(l)}</th>)}</tr></thead><tbody>
-      {data!.keys.map(k => <tr key={k.id}><td>{k.name || k.id}<div className="muted small">{k.created_at}</div></td><td><div className="row-actions">
+      {keys.map(k => <tr key={k.id}><td>{k.name || k.id}<div className="muted small">{k.created_at}</div></td><td><div className="row-actions">
         <span className="mono">{k.preview}</span><button className="icon-btn" disabled={action.busy || !k.can_copy}
           title={t(k.can_copy ? '复制密钥' : '历史密钥仅有哈希，无法还原')} aria-label={`${t('复制密钥')} ${k.name || k.id}`}
           onClick={() => { void action.run(async () => {
@@ -33,7 +36,7 @@ export default function Keys() {
         <td>{k.rpm || '∞'} RPM · {k.tpm || '∞'} TPM<div className="small muted">{k.budget === null ? t('无预算上限') : `${k.budget} ${k.currency}`}</div></td>
         <td><Toggle checked={k.enabled} disabled={action.busy} label={t('启用')} onChange={value => { void action.run(() => mutate(`/keys/${k.id}`, 'PATCH', { enabled: value }, true)) }} /></td>
         <td><button className="btn btn-sm" onClick={() => { setDraft(k); setRevision(data!.key_revision) }}>{t('编辑')}</button></td></tr>)}
-    </tbody></table>{!data!.keys.length && <Empty text="暂无下游密钥" />}</div>
+    </tbody></table>{!keys.length && <Empty text="暂无下游密钥" />}</div>
     <Modal open={!!draft} onClose={() => setDraft(null)} title={draft?.id ? '编辑密钥' : '创建密钥'} width={760}>
       {draft && <><ErrorBar error={action.error} /><div className="form-grid two">
         <Field label="名称"><input className="input" value={draft.name} onChange={e => edit('name', e.target.value)} /></Field>

@@ -8,6 +8,7 @@ import { Empty, ErrorBar } from '../components/Form'
 import { ModelEditor } from '../components/ModelEditor'
 import { t } from '../i18n'
 
+const byName = (a: string, b: string) => a.localeCompare(b, 'zh-Hans-CN', { numeric: true })
 const testLabels = { success: '成功', failure: '失败', partial: '部分成功' } as const
 
 export default function Models() {
@@ -39,11 +40,12 @@ export default function Models() {
     if (group) group.models.push(model)
     else groups.push({ id: identity, name: model.plugin_name, models: [model] })
   }
-  const providerGroups = groups.filter(group => group.models.length)
+  const providerGroups = groups.filter(group => group.models.length).sort((a, b) => byName(a.name || '', b.name || ''))
   const activeProvider = providerGroups.find(group => group.id === provider)
   const search = query.trim().toLowerCase()
   const visibleModels = (activeProvider?.models ?? models).filter(m =>
     `${m.id} ${m.display_name}`.toLowerCase().includes(search))
+    .sort((a, b) => byName(a.display_name || a.id || '', b.display_name || b.id || ''))
   const testModel = async (model: Entity) => {
     const revision = data!.revision
     const targets: Entity[] = data!.deployments.filter(d => d.public_model === model.id).map(d => {

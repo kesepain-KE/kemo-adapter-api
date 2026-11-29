@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { ChevronRight, RefreshCw, Search } from 'lucide-react'
 import { api, useConsole } from '../console'
 import type { Entity } from '../console'
-import { Modal, PageHeader } from '../components/UI'
+import { Modal, PageHeader, useToast } from '../components/UI'
 import { Empty, ErrorBar, Field } from '../components/Form'
 import { Select } from '../components/Select'
 import { DateTimePicker } from '../components/DateTimePicker'
@@ -20,6 +20,21 @@ const cacheRatio = (usage: Entity | null) => usage && usage.input_tokens > 0 && 
   ? `${(100 * usage.cached_input_tokens / usage.input_tokens).toFixed(1)}%` : '—'
 const cost = (item: Entity) => item.cost == null ? t('未知') : formatCost(item.display_cost, 6)
 const source = (item: Entity) => item.key_name || item.key_id || (logLabels[item.subject_id] ? t(logLabels[item.subject_id]) : item.subject_id) || t('历史记录')
+
+const logWindowSize = 64_000
+type LogText = { text: string; offsets: number[] }
+
+function windowOffsets(text: string) {
+  const offsets = [0]
+  for (let end = logWindowSize; end < text.length; end += logWindowSize) {
+    const before = text.charCodeAt(end - 1)
+    const after = text.charCodeAt(end)
+    if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) end--
+    offsets.push(end)
+  }
+  offsets.push(text.length)
+  return offsets
+}
 
 export default function Logs() {
   const { data } = useConsole()
@@ -105,6 +120,7 @@ function LogDetail({ item, onClose }: { item: Entity; onClose: () => void }) {
   const [body, setBody] = useState<Entity | null>(null)
   const [error, setError] = useState('')
   const [tab, setTab] = useState('request')
+  const [texts, setTexts] = useState<Partial<Record<string, LogText>>>({})
   useEffect(() => {
     const controller = new AbortController()
     api(`/logs/${encodeURIComponent(item.request_id)}/${item.attempt_no}`, { signal: controller.signal })
@@ -127,6 +143,17 @@ function LogDetail({ item, onClose }: { item: Entity; onClose: () => void }) {
   const truncated = body?.detail?.truncated === true
   const bodyTabs = truncated ? [['request', '正文预览'], ['metadata', '计量详情']]
     : [['request', '完整请求'], ['response', '完整返回'], ['upstream', '上游原始交互'], ['metadata', '计量详情']]
+  const preview: string | null = truncated && tab !== 'metadata' ? body.detail.body : null
+  const value = preview ?? values[tab]
+  const loading = !body && !error
+  const content = texts[tab]
+  useEffect(() => {
+    if (loading || value == null || content) return
+    const text = preview ?? JSON.stringify(value, null, 2)
+    const offsets = windowOffsets(text)
+    setTexts(current => ({ ...current, [tab]: { text, offsets } }))
+  }, [loading, value, content, preview, tab])
+
   return <Modal open onClose={onClose} title="调用详情" subtitle={`${item.request_id} · #${item.attempt_no}`} width={1080}>
     <ErrorBar error={error} />
     <div className="log-detail-metrics">{metrics.map(([label, value]) => <div key={label}><span>{t(label)}</span><strong>{value}</strong></div>)}</div>
@@ -137,10 +164,45 @@ function LogDetail({ item, onClose }: { item: Entity; onClose: () => void }) {
         <button key={id} type="button" role="tab" aria-selected={tab === id} className={`provider-tab${tab === id ? ' active' : ''}`} onClick={() => setTab(id)}>{t(label)}</button>)}
     </div>
     {truncated && <p className="hint" role="status">{t('日志正文已截断，原始大小 {value0} 字节；以下为脱敏后的内容预览。', { value0: count(body.detail.original_bytes) })}</p>}
-    {truncated && tab !== 'metadata'
-      ? <pre className="config-preview log-body" role="tabpanel">{body.detail.body}</pre>
-      : !body && !error ? <p className="hint">{t('正在加载')}</p> : values[tab] == null
+    {!loading && value == null
       ? <p className="hint">{t('此记录未留存正文，或正文已按保留期清理。')}</p>
-      : <pre className="config-preview log-body" role="tabpanel">{JSON.stringify(values[tab], null, 2)}</pre>}
+      : content ? <LogBody key={tab} content={content} preview={preview !== null} />
+      : <p className="hint">{t('正在加载')}</p>}
   </Modal>
+}
+
+function LogBody({ content: { text, offsets }, preview }: { content: LogText; preview: boolean }) {
+  const [page, setPage] = useState(0)
+  const toast = useToast()
+  const last = offsets.length - 2
+
+  async function copy() {
+    try {
+      if (navigator.clipboard) await navigator.clipboard.writeText(text)
+      else {
+        const onCopy = (event: ClipboardEvent) => {
+          event.clipboardData!.setData('text/plain', text)
+          event.preventDefault()
+        }
+        document.addEventListener('copy', onCopy)
+        try {
+          if (!document.execCommand('copy')) throw new Error()
+        } finally { document.removeEventListener('copy', onCopy) }
+      }
+      toast(t('已复制'))
+    } catch { toast(t('浏览器拒绝访问剪贴板')) }
+  }
+
+  return <>
+    <div className="row-actions log-body-actions">
+      {last > 0 && <>
+        <button type="button" className="btn" disabled={page === 0} onClick={() => setPage(page - 1)}>{t('上一页')}</button>
+        <span className="small muted" aria-live="polite">{page + 1} / {last + 1}</span>
+        <button type="button" className="btn" disabled={page === last} onClick={() => setPage(page + 1)}>{t('下一页')}</button>
+        <button type="button" className="btn" disabled={page === last} onClick={() => setPage(last)}>{t('跳到末尾')}</button>
+      </>}
+      <button type="button" className="btn" onClick={copy}>{t(preview ? '复制预览' : '复制全文')}</button>
+    </div>
+    <pre key={page} className="config-preview log-body" role="tabpanel">{text.slice(offsets[page], offsets[page + 1])}</pre>
+  </>
 }
