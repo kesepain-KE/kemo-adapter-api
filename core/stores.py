@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -18,10 +19,16 @@ import time
 from typing import Protocol
 from uuid import uuid4
 
-from core.models import KemoResponse, KemoResponseBatch, SSEEvent
+from core.models import KemoResponse, KemoResponseBatch, SSEEvent, StreamEventType
 
 
 logger = logging.getLogger(__name__)
+
+_DISPLAY_DELTA_TYPES = {
+    StreamEventType.OUTPUT_TEXT_DELTA,
+    StreamEventType.REASONING_CONTENT_DELTA,
+    StreamEventType.REASONING_SUMMARY_DELTA,
+}
 
 
 class InternalStatus(StrEnum):
@@ -62,6 +69,7 @@ class ExecutionRecord:
     events: list[SSEEvent] = field(default_factory=list)
     persisted_sequence: int = field(default=-1, repr=False)
     pending_events: list[SSEEvent] = field(default_factory=list, repr=False)
+    pending_flush_ready: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     pending_flush_task: asyncio.Task[None] | None = field(default=None, repr=False)
     pending_flush_error: BaseException | None = field(default=None, repr=False)
     condition: asyncio.Condition = field(default_factory=asyncio.Condition, repr=False)
@@ -354,12 +362,14 @@ class SQLiteExecutionStore:
                 if cached.request_hash != record.request_hash:
                     raise IdempotencyConflict(record.request_id)
                 return cached, False
-            row, created = await asyncio.to_thread(self._create_or_get_sync, record)
-            resolved = record if created else await asyncio.to_thread(self._hydrate_sync, row)
+            row = await asyncio.to_thread(self._insert_or_get_existing_sync, record)
+            resolved = (
+                record if row is None else await asyncio.to_thread(self._hydrate_sync, row)
+            )
             if resolved.request_hash != record.request_hash:
                 raise IdempotencyConflict(record.request_id)
             self._cache(resolved)
-            return resolved, created
+            return resolved, row is None
 
     async def get_by_request_id(
         self, tenant_id: str, request_id: str
@@ -447,25 +457,32 @@ class SQLiteExecutionStore:
                 self._cancel_pending_flush(record)
                 delayed_cancel = await self._flush_pending_locked(record)
                 notify = True
-            elif record.pending_flush_task is None:
-                record.pending_flush_task = asyncio.create_task(
-                    self._flush_after_delay(record),
-                    name=f"execution-event-flush:{record.response_id}",
-                )
+            else:
+                if event.type in _DISPLAY_DELTA_TYPES:
+                    record.pending_flush_ready.set()
+                if record.pending_flush_task is None:
+                    record.pending_flush_task = asyncio.create_task(
+                        self._flush_when_ready(record),
+                        name=f"execution-event-flush:{record.response_id}",
+                    )
         if notify:
             await self._notify(record)
         if delayed_cancel:
             raise asyncio.CancelledError
 
-    async def _flush_after_delay(self, record: ExecutionRecord) -> None:
+    async def _flush_when_ready(self, record: ExecutionRecord) -> None:
         try:
-            await asyncio.sleep(self.event_flush_interval_seconds)
+            if not record.pending_flush_ready.is_set():
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(self.event_flush_interval_seconds):
+                        await record.pending_flush_ready.wait()
             notify = False
             delayed_cancel = False
             async with self._lock:
                 if record.pending_flush_task is not asyncio.current_task():
                     return
                 record.pending_flush_task = None
+                record.pending_flush_ready.clear()
                 if record.pending_events:
                     delayed_cancel = await self._flush_pending_locked(record)
                     notify = True
@@ -538,6 +555,7 @@ class SQLiteExecutionStore:
     def _cancel_pending_flush(self, record: ExecutionRecord) -> None:
         task = record.pending_flush_task
         record.pending_flush_task = None
+        record.pending_flush_ready.clear()
         if task is not None and task is not asyncio.current_task() and not task.done():
             task.cancel()
 
@@ -755,9 +773,9 @@ class SQLiteExecutionStore:
             connection.rollback()
             raise
 
-    def _create_or_get_sync(
+    def _insert_or_get_existing_sync(
         self, record: ExecutionRecord
-    ) -> tuple[sqlite3.Row, bool]:
+    ) -> sqlite3.Row | None:
         now = time.time()
         connection = self._require_connection()
         try:
@@ -788,13 +806,15 @@ class SQLiteExecutionStore:
                     now,
                 ),
             )
-            row = connection.execute(
-                "SELECT * FROM executions WHERE tenant_id = ? AND request_id = ?",
-                (record.tenant_id, record.request_id),
-            ).fetchone()
+            row = None
+            if cursor.rowcount != 1:
+                row = connection.execute(
+                    "SELECT * FROM executions WHERE tenant_id = ? AND request_id = ?",
+                    (record.tenant_id, record.request_id),
+                ).fetchone()
+                assert row is not None
             connection.commit()
-            assert row is not None
-            return row, cursor.rowcount == 1
+            return row
         except BaseException:
             connection.rollback()
             raise

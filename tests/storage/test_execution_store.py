@@ -35,11 +35,17 @@ def _record(
     )
 
 
-def _reasoning_event(record: ExecutionRecord, sequence: int) -> SSEEvent:
+def _delta_event(
+    record: ExecutionRecord,
+    sequence: int,
+    kind: ProviderEventKind = ProviderEventKind.REASONING_CONTENT_DELTA,
+) -> SSEEvent:
+    text = kind == ProviderEventKind.TEXT_DELTA
     return EventAssembler.assemble(
         ProviderEvent(
-            kind=ProviderEventKind.REASONING_CONTENT_DELTA,
-            item_id="rs_1",
+            kind=kind,
+            item_id="msg_1" if text else "rs_1",
+            content_index=0 if text else None,
             delta=f"delta-{sequence}",
         ),
         request_id=record.request_id,
@@ -63,12 +69,12 @@ class _CountingSQLiteExecutionStore(SQLiteExecutionStore):
         super()._append_events_sync(record, events, persist_record)
 
 
-class _BlockingSQLiteExecutionStore(SQLiteExecutionStore):
-    def __init__(self, root: Path) -> None:
+class _BlockingSQLiteExecutionStore(_CountingSQLiteExecutionStore):
+    def __init__(self, root: Path, *, event_batch_size: int) -> None:
         super().__init__(
             root,
             event_flush_interval_seconds=60,
-            event_batch_size=1,
+            event_batch_size=event_batch_size,
         )
         self.write_started = threading.Event()
         self.allow_write = threading.Event()
@@ -105,8 +111,12 @@ def test_sqlite_execution_store_persists_idempotency_and_terminal_response(
     async def scenario() -> None:
         first = SQLiteExecutionStore(tmp_path, retention_hours=24)
         await first.initialize()
+        statements: list[str] = []
+        first._require_connection().set_trace_callback(statements.append)
         record, created = await first.create_or_get(_record())
         assert created is True
+        assert not any(sql.startswith("SELECT") for sql in statements)
+        first._require_connection().set_trace_callback(None)
         response = KemoResponse(
             id=record.response_id,
             request_id=record.request_id,
@@ -145,6 +155,11 @@ def test_sqlite_execution_store_recovers_interrupted_stream_for_replay(
         )
         await first.append_event(record, created)
         await first.save(record)
+        delta = _delta_event(record, 1)
+        await first.append_event(record, delta)
+        stream = first.subscribe(record, after_sequence=created.sequence)
+        assert await asyncio.wait_for(anext(stream), timeout=1) == delta
+        await stream.aclose()
         await first.close()
 
         second = SQLiteExecutionStore(tmp_path, retention_hours=24)
@@ -159,12 +174,14 @@ def test_sqlite_execution_store_recovers_interrupted_stream_for_replay(
         }
         assert [event.type for event in recovered.events] == [
             "response.created",
+            "reasoning.content.delta",
             "response.incomplete",
         ]
+        assert recovered.events[1] == delta
         replay = [
             event
             async for event in second.subscribe(
-                recovered, after_sequence=created.sequence
+                recovered, after_sequence=delta.sequence
             )
         ]
         assert [event.type for event in replay] == ["response.incomplete"]
@@ -222,7 +239,7 @@ def test_terminal_event_and_response_commit_atomically(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-def test_non_terminal_events_are_batched_in_memory_before_publish(
+def test_full_batch_commits_once_without_merging_display_events(
     tmp_path: Path,
 ) -> None:
     async def scenario() -> None:
@@ -239,19 +256,61 @@ def test_non_terminal_events_are_batched_in_memory_before_publish(
             response_id=record.response_id,
         )
         await store.append_event(record, created)
-        await store.append_event(record, _reasoning_event(record, 1))
+        await store.append_event(record, _delta_event(record, 1))
 
         assert record.events == []
         assert [event.sequence for event in record.pending_events] == [0, 1]
         assert record.next_sequence == 2
         assert store.persisted_batches == []
 
-        await store.append_event(record, _reasoning_event(record, 2))
+        await store.append_event(record, _delta_event(record, 2))
 
         assert [event.sequence for event in record.events] == [0, 1, 2]
         assert record.pending_events == []
         assert record.persisted_sequence == 2
         assert store.persisted_batches == [[0, 1, 2]]
+        await store.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("kind", [
+    ProviderEventKind.TEXT_DELTA,
+    ProviderEventKind.REASONING_SUMMARY_DELTA,
+    ProviderEventKind.REASONING_CONTENT_DELTA,
+])
+def test_display_delta_wakes_pending_commit_and_keeps_queued_events_together(
+    tmp_path: Path, kind: ProviderEventKind,
+) -> None:
+    async def scenario() -> None:
+        store = _BlockingSQLiteExecutionStore(tmp_path, event_batch_size=32)
+        await store.initialize()
+        record, _ = await store.create_or_get(_record())
+        stream = store.subscribe(record)
+        subscriber = asyncio.create_task(anext(stream))
+        created = EventAssembler.created(
+            request_id=record.request_id,
+            response_id=record.response_id,
+        )
+        await store.append_event(record, created)
+        await asyncio.sleep(0)  # Let the existing delayed flush start waiting.
+
+        first = _delta_event(record, 1, kind)
+        second = _delta_event(record, 2, kind)
+        await store.append_event(record, first)
+        await store.append_event(record, second)
+        try:
+            assert await asyncio.to_thread(store.write_started.wait, 1)
+            assert record.events == []
+            assert not subscriber.done()
+        finally:
+            store.allow_write.set()
+
+        assert await asyncio.wait_for(subscriber, timeout=1) == created
+        assert await asyncio.wait_for(anext(stream), timeout=1) == first
+        assert await asyncio.wait_for(anext(stream), timeout=1) == second
+        assert store.persisted_batches == [[0, 1, 2]]
+        await stream.aclose()
         await store.close()
 
     asyncio.run(scenario())
@@ -366,7 +425,7 @@ def test_pending_sequence_is_reserved_before_batch_commit(tmp_path: Path) -> Non
         await store.append_event(record, created)
 
         with pytest.raises(RuntimeError, match="SSE sequence 应为 1"):
-            await store.append_event(record, _reasoning_event(record, 0))
+            await store.append_event(record, _delta_event(record, 0))
         assert record.next_sequence == 1
         await store.close()
 
@@ -437,7 +496,7 @@ def test_cancelled_append_finishes_commit_before_exposing_cancellation(
     tmp_path: Path,
 ) -> None:
     async def scenario() -> None:
-        store = _BlockingSQLiteExecutionStore(tmp_path)
+        store = _BlockingSQLiteExecutionStore(tmp_path, event_batch_size=1)
         await store.initialize()
         record, _ = await store.create_or_get(_record())
         subscriber = asyncio.create_task(anext(store.subscribe(record)))
