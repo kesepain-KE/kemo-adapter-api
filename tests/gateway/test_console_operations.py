@@ -460,9 +460,13 @@ def test_reasoning_stream_total_timeout_preserves_details_and_closes_upstream(tm
     class ReasoningBody(httpx.AsyncByteStream):
         async def __aiter__(self):
             frame = {"choices": [{"index": 0, "delta": {"reasoning_content": "still thinking"}}]}
-            while True:
+            # 先发少量帧再进入单次长等待：总超时的取消落在稳定 await 点上。
+            # 忙循环每 10ms yield 一次会在 Windows 计时精度下与取消恢复竞态，
+            # 导致响应任务被静默丢弃（CI Windows 3.12 挂死复现）。
+            for _ in range(3):
                 yield ("data: " + json.dumps(frame) + "\n\n").encode()
                 await asyncio.sleep(.01)
+            await asyncio.sleep(60)
 
         async def aclose(self):
             closed.append(True)
