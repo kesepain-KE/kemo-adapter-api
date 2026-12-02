@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hmac
 import secrets
 import time
@@ -165,8 +166,9 @@ class KeyService:
                 context.gateway_key_id, context.response_id, now, reserve, reserved_cost, currency,
             ))
 
-    def settle(self, context):
-        with self.store.transaction() as db:
+    def settle(self, context, *, db=None):
+        transaction = self.store.transaction() if db is None else nullcontext(db)
+        with transaction as db:
             totals = db.execute("""SELECT SUM(u.body IS NULL) AS missing FROM attempts a
                 LEFT JOIN usage_evidence u USING(request_id,attempt_no) WHERE a.response_id=?""",
                 (context.response_id,)).fetchone()

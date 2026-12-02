@@ -182,6 +182,7 @@ def create_app(
             await details_cleanup
         await restart_service.stop_watcher()
         await runtime_state.mark_stopping()
+        await registry.router.wait_for_stream_details()
         await assets.close()
         await executions.close()
         await statistics.close()

@@ -4,6 +4,7 @@ import asyncio
 from contextlib import aclosing
 from dataclasses import dataclass, field
 import json
+import logging
 import math
 from pathlib import Path
 import random
@@ -32,6 +33,7 @@ from gateway.store import utc_now
 from gateway.resources import SOURCE_ROOT, builtin_templates, inventory, load_builtin_adapters, resource_stamp
 
 
+logger = logging.getLogger(__name__)
 BUILTINS = load_builtin_adapters()
 
 
@@ -125,6 +127,7 @@ class Router:
         self._cooldown = {}
         self._rpm = {}
         self._credential_health = {}
+        self._stream_detail_writes: set[asyncio.Task[None]] = set()
 
     def credentials(self, upstream):
         now = time.monotonic()
@@ -356,6 +359,7 @@ class Router:
         generation = route.generation
         usage, error, cancelled = Usage(), None, False
         finished = False
+        deferred_trace = None
         try:
             plan = self.plan(route, context)
             selected = next((p for p in plan if self.reserve_deployment(p[0])), None)
@@ -386,8 +390,17 @@ class Router:
                         if event.kind in {Kind.COMPLETED, Kind.INCOMPLETE, Kind.FAILED, Kind.CANCELLED, Kind.ERROR}:
                             cancelled = event.kind == Kind.CANCELLED
                             self.record_credential(generation, upstream, credential, error)
-                            self.metering.finish(context, 1, started, deployment, usage, error=error,
-                                                 cancelled=cancelled, upstream=upstream)
+                            defer_detail = (
+                                event.kind == Kind.COMPLETED and error is None
+                                and self.metering.log_detail_mode == "full"
+                            )
+                            self.metering.finish(
+                                context, 1, started, deployment, usage, error=error,
+                                cancelled=cancelled, upstream=upstream, defer_detail=defer_detail,
+                                settle=(lambda db: self.keys.settle(context, db=db)) if defer_detail else None,
+                            )
+                            if defer_detail:
+                                deferred_trace = started
                             finished = True
                         yield event
                 self.record_credential(generation, upstream, credential, error)
@@ -416,7 +429,32 @@ class Router:
                     self.metering.finish(context, 1, started, deployment, usage, error=error, cancelled=cancelled,
                                          upstream=upstream)
         finally:
-            self.keys.settle(context)
+            if deferred_trace is None:
+                self.keys.settle(context)
+            else:
+                await self._save_stream_detail(context.response_id, deferred_trace)
+
+    async def _save_stream_detail(self, response_id, trace):
+        # Keep the producer's lease until detail persistence finishes.
+        write = asyncio.create_task(
+            asyncio.to_thread(self.metering.save_detail, response_id, 1, trace),
+            name=f"stream-detail:{response_id}",
+        )
+        self._stream_detail_writes.add(write)
+        try:
+            (result,), cancelled = await _settle(write)
+            if isinstance(result, BaseException):
+                logger.warning("Deferred stream detail failed for %s (%s)", response_id, type(result).__name__)
+            if cancelled is not None:
+                raise cancelled
+        finally:
+            self._stream_detail_writes.discard(write)
+            self.metering.release_trace(response_id, 1)
+
+    async def wait_for_stream_details(self):
+        _, cancelled = await _settle(*self._stream_detail_writes)
+        if cancelled is not None:
+            raise cancelled
 
     def health(self):
         now = time.monotonic()
@@ -426,7 +464,7 @@ class Router:
 async def _settle(*operations):
     group = asyncio.gather(*operations, return_exceptions=True)
     cancelled = None
-    # Cancellation of a publish must not interrupt process creation or cleanup.
+    # Cancelling the caller must not interrupt in-flight cleanup or finalization.
     while not group.done():
         try:
             await asyncio.shield(group)

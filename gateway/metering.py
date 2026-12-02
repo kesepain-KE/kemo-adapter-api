@@ -71,6 +71,23 @@ class Metering:
             return trace.payload(self.log_detail_max_bytes) if trace.capture_details else None
         return self.store.attempt_detail(request_id, attempt_no)
 
+    def _encode_detail(self, trace):
+        return zlib.compress(
+            json.dumps(trace.payload(self.log_detail_max_bytes), ensure_ascii=False).encode("utf-8"),
+        )
+
+    @staticmethod
+    def _insert_detail(db, response_id, no, body):
+        db.execute("INSERT INTO attempt_details VALUES(?,?,?)", (response_id, no, body))
+
+    def save_detail(self, response_id, no, trace):
+        body = self._encode_detail(trace)
+        with self.store.transaction() as db:
+            self._insert_detail(db, response_id, no, body)
+
+    def release_trace(self, response_id, no):
+        self._active.pop((response_id, no), None)
+
     def start(self, context, no, deployment, upstream, *, request=None, method=None, credential=None, task="llm"):
         trace = AttemptTrace(
             document(request), tenant_id=context.tenant_id, operation=method,
@@ -95,7 +112,7 @@ class Metering:
         return trace
 
     def finish(self, context, no, started, deployment, usage, *, error=None, cancelled=False,
-               upstream=None, task="llm"):
+               upstream=None, task="llm", defer_detail=False, settle=None):
         trace = started
         try:
             latency_ms = (time.monotonic() - trace.started) * 1000
@@ -113,10 +130,10 @@ class Metering:
                 "partial" if usage.measurement.exact_fields else "unknown"
             )
             body = None
-            if self.log_detail_mode == "full" or (self.log_detail_mode == "errors" and (error or cancelled)):
-                body = zlib.compress(
-                    json.dumps(trace.payload(self.log_detail_max_bytes), ensure_ascii=False).encode("utf-8"),
-                )
+            if not defer_detail and (
+                self.log_detail_mode == "full" or (self.log_detail_mode == "errors" and (error or cancelled))
+            ):
+                body = self._encode_detail(trace)
             with self.store.transaction() as db:
                 db.execute("""UPDATE attempts SET status=?,latency_ms=?,error_code=?,first_token_ms=?,tokenizer=?
                     WHERE request_id=? AND attempt_no=?""", (
@@ -131,6 +148,9 @@ class Metering:
                     context.response_id, no, amount, deployment.price.currency, int(complete),
                 ))
                 if body is not None:
-                    db.execute("INSERT INTO attempt_details VALUES(?,?,?)", (context.response_id, no, body))
+                    self._insert_detail(db, context.response_id, no, body)
+                if settle is not None:
+                    settle(db)
         finally:
-            self._active.pop((context.response_id, no), None)
+            if not defer_detail:
+                self.release_trace(context.response_id, no)
