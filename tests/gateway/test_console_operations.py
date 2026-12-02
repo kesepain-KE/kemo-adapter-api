@@ -6,7 +6,9 @@ from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
 import asyncio
+from threading import Event
 import time
+from types import SimpleNamespace
 import zlib
 
 import httpx
@@ -381,6 +383,75 @@ def test_stream_trace_first_token_complete_sse_and_estimated_usage(tmp_path, mon
             assert body["upstream_exchanges"][0]["response"] == raw
             assert body["upstream_exchanges"][0]["complete"]
             assert body["response"]["output"][0]["content"][0]["text"] == "Hello world"
+
+
+@pytest.mark.parametrize("detail_fails", [False, True])
+def test_stream_terminal_and_settlement_do_not_wait_for_success_detail(
+    tmp_path, monkeypatch, caplog, detail_fails,
+):
+    compressing, release = Event(), Event()
+
+    def compress(body):
+        compressing.set()
+        if not release.wait(10):
+            raise TimeoutError("test did not release the success detail")
+        if detail_fails:
+            raise zlib.error("test detail encoding failed")
+        return zlib.compress(body)
+
+    monkeypatch.setattr("gateway.metering.zlib", SimpleNamespace(compress=compress))
+    frames = [
+        {"id": "upstream", "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": "stop"}]},
+        {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2}},
+    ]
+    raw = "".join("data: " + json.dumps(frame) + "\n\n" for frame in frames) + "data: [DONE]\n\n"
+    with instance(tmp_path, monkeypatch, lambda _: httpx.Response(200, text=raw)) as (client, app):
+        add_upstream(client)
+        register(client, capabilities={"streaming": True, "limits": {"context_window": 16}})
+        deployment = state(client)["deployments"][0]["id"]
+        assert mutate(client, f"/deployments/{deployment}", {
+            "price": {"input_per_million": 1_000_000, "output_per_million": 1_000_000},
+        }, method="PATCH").status_code == 200
+        issued = mutate(client, "/keys", {"budget": 64, "tpm": 128}, key=True)
+        assert issued.status_code == 200
+        store = app.state.registry.store
+        statements = []
+        store._db.set_trace_callback(statements.append)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(invoke, client, issued.json()["token"], "req_deferred_detail", stream=True)
+            try:
+                assert compressing.wait(5)
+                response = future.result(timeout=3)
+                assert response.status_code == 200
+                events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+                terminal = events[-1]
+                assert terminal["type"] == "response.completed"
+                response_id = terminal["response_id"]
+                item = client.get("/admin/api/logs").json()["items"][0]
+                assert (item["status"], item["usage"]["total_tokens"], item["cost"]) == ("completed", 5, 5)
+                with store._lock:
+                    row = store._db.execute(
+                        "SELECT finished, reserved_tokens, reserved_cost FROM admission WHERE response_id=?",
+                        (response_id,),
+                    ).fetchone()
+                assert tuple(row) == (1, 5, 5)
+                assert store.attempt_detail(response_id, 1) is None
+                detail = client.get(f"/admin/api/logs/{response_id}/1").json()["detail"]
+                assert detail["upstream_exchanges"][0]["response"] == raw
+                assert app.state.runtime_state.active_executions == 1
+            finally:
+                release.set()
+
+        assert client.portal.call(app.state.runtime_state.wait_for_idle, 5)
+        detail = store.attempt_detail(response_id, 1)
+        assert statements.count("COMMIT") == (3 if detail_fails else 4)
+        assert not app.state.registry.router.metering._active
+        if detail_fails:
+            assert detail is None
+            assert "Deferred stream detail failed" in caplog.text
+            assert invoke(client, issued.json()["token"], "req_deferred_detail", stream=True).text == response.text
+        else:
+            assert detail["upstream_exchanges"][0]["response"] == raw
 
 
 def test_reasoning_stream_total_timeout_preserves_details_and_closes_upstream(tmp_path, monkeypatch):
