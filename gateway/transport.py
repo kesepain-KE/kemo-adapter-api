@@ -250,36 +250,32 @@ class Transport:
                 exchange = trace.exchanges[-1]
                 exchange["complete"] = False
                 trace.stream_bodies.append((exchange, chunks))
-            try:
-                async for chunk in response.aiter_bytes():
-                    if trace is not None:
-                        chunks.append(chunk)
-                    buffer += chunk
-                    if len(buffer) > 1024 * 1024:
-                        raise upstream_error(code="UPSTREAM_EVENT_TOO_LARGE")
-                    while b"\n\n" in buffer or b"\r\n\r\n" in buffer:
-                        separator = b"\r\n\r\n" if b"\r\n\r\n" in buffer and (
-                            b"\n\n" not in buffer or buffer.index(b"\r\n\r\n") < buffer.index(b"\n\n")
-                        ) else b"\n\n"
-                        frame, buffer = buffer.split(separator, 1)
-                        lines = frame.decode("utf-8").splitlines()
-                        data = "\n".join(line[5:].lstrip(" ") for line in lines if line.startswith("data:"))
-                        if not data or data == "[DONE]":
-                            continue
-                        try:
-                            value = json.loads(data)
-                        except ValueError:
-                            raise upstream_error(code="UPSTREAM_INVALID_EVENT") from None
-                        if not isinstance(value, dict):
-                            raise upstream_error(code="UPSTREAM_INVALID_EVENT")
-                        yield value
-                if buffer.strip() and not buffer.lstrip().startswith(b":"):
-                    raise upstream_error(code="UPSTREAM_TRUNCATED_EVENT")
+            async for chunk in response.aiter_bytes():
                 if trace is not None:
-                    exchange["complete"] = True
-            finally:
-                if trace is not None:
-                    exchange["response"] = b"".join(chunks).decode("utf-8", errors="replace")
+                    chunks.append(chunk)
+                buffer += chunk
+                if len(buffer) > 1024 * 1024:
+                    raise upstream_error(code="UPSTREAM_EVENT_TOO_LARGE")
+                while b"\n\n" in buffer or b"\r\n\r\n" in buffer:
+                    separator = b"\r\n\r\n" if b"\r\n\r\n" in buffer and (
+                        b"\n\n" not in buffer or buffer.index(b"\r\n\r\n") < buffer.index(b"\n\n")
+                    ) else b"\n\n"
+                    frame, buffer = buffer.split(separator, 1)
+                    lines = frame.decode("utf-8").splitlines()
+                    data = "\n".join(line[5:].lstrip(" ") for line in lines if line.startswith("data:"))
+                    if not data or data == "[DONE]":
+                        continue
+                    try:
+                        value = json.loads(data)
+                    except ValueError:
+                        raise upstream_error(code="UPSTREAM_INVALID_EVENT") from None
+                    if not isinstance(value, dict):
+                        raise upstream_error(code="UPSTREAM_INVALID_EVENT")
+                    yield value
+            if buffer.strip() and not buffer.lstrip().startswith(b":"):
+                raise upstream_error(code="UPSTREAM_TRUNCATED_EVENT")
+            if trace is not None:
+                exchange["complete"] = True
 
     async def close(self):
         await asyncio.gather(*(client.aclose() for client in self._proxy_clients.values()))

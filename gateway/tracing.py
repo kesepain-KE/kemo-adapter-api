@@ -71,12 +71,17 @@ class AttemptTrace:
 
     def payload(self, max_bytes=4 * 1024 * 1024):
         # Redact before truncation so a cut cannot leave a partial credential.
-        for exchange, chunks in self.stream_bodies:
-            exchange["response"] = b"".join(chunks).decode("utf-8", errors="replace")
+        responses = {
+            id(exchange): b"".join(chunks).decode("utf-8", errors="replace")
+            for exchange, chunks in self.stream_bodies
+        }
         detail = {
             "tenant_id": self.tenant_id, "operation": self.operation,
             "request": self.request, "response": document(self.response),
-            "upstream_exchanges": self.exchanges,
+            "upstream_exchanges": [
+                {**exchange, "response": responses[id(exchange)]} if id(exchange) in responses else exchange
+                for exchange in self.exchanges
+            ],
         }
         text = redact_secrets(json.dumps(detail, ensure_ascii=False), self.secrets)
         encoded = text.encode("utf-8")

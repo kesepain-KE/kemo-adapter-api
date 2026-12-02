@@ -127,6 +127,8 @@ def test_connection_auth_and_extra_parameters_reach_wire(tmp_path, monkeypatch, 
         response = invoke(client, key(client)["token"], stream=stream)
         assert response.status_code == 200, response.text
         assert len(seen) == 1
+        if stream:
+            assert client.portal.call(app.state.runtime_state.wait_for_idle, 5)
         detail = app.state.registry.store.attempt_detail(
             app.state.registry.store.attempts(1)[0]["request_id"], 1,
         )

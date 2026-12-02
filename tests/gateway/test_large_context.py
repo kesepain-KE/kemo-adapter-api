@@ -329,6 +329,7 @@ def test_detail_expiry_keeps_summaries_usage_costs_and_thirty_day_statistics(tmp
                            "content": [{"type": "text", "text": "hello"}]}],
             })
             assert "response.completed" in response.text
+        assert client.portal.call(app.state.runtime_state.wait_for_idle, 5)
         now = datetime.now(timezone.utc)
         stats = app.state.statistics
         paths = {}
