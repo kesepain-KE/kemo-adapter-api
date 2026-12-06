@@ -16,6 +16,11 @@ FRONTEND_PATTERNS = (
     "web/frontend/tsconfig.json",
     "web/frontend/tsconfig.app.json",
     "web/frontend/tsconfig.node.json",
+    "LICENSE",
+    "llm-adapter-kemo.ico",
+    "requirements.txt",
+    "gateway/tokenizers/",
+    "vendor/kemo-protocol.lock.json",
 )
 
 
