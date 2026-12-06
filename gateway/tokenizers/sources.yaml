@@ -46,6 +46,11 @@ notices/minimax.model-card.md:
   sha256: a9b0e3b1f649531ebffb24952de6de97d340b5ef6a944a872cabe00060357965
   bytes: 22044
   license: other
+notices/minimax.LICENSE.txt:
+  url: https://raw.githubusercontent.com/MiniMax-AI/MiniMax-M2/a01f06af0e56b2bc992c81354155fa9c29d8a2ed/LICENSE
+  sha256: 1a75fb68199afb1fcf3896b070b20ea05fe628945b946489d97d50b6a72eb10e
+  bytes: 1453
+  license: modified-mit
 mistral.json.gz:
   url: https://huggingface.co/mistralai/Mistral-Small-3.1-24B-Instruct-2503/resolve/68faf511d618ef198fef186659617cfd2eb8e33a/tokenizer.json
   sha256: 3f91fc10b3c6ae4f65320a9d6da6b1ecba2132697c6610754651498c22376bde
