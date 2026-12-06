@@ -1,0 +1,26 @@
+# 对照 gateway/tokenizers/sources.yaml 的固定来源；只有模型卡的条目留待复核。
+deepseek: { license: MIT, documents: [deepseek.LICENSE] }
+openai: { license: MIT, documents: [openai.LICENSE] }
+qwen: { license: Apache-2.0, documents: [qwen.LICENSE] }
+glm: { license: MIT, modelCard: notices/glm.model-card.md }
+minimax: { license: Modified MIT, documents: [notices/minimax.LICENSE.txt] }
+mistral: { license: Apache-2.0, modelCard: notices/mistral.model-card.md }
+hunyuan: { license: Tencent Hunyuan Community License, documents: [notices/hunyuan-0.LICENSE.txt] }
+ernie: { license: Apache-2.0, documents: [notices/ernie-0.LICENSE.txt] }
+doubao: { license: Apache-2.0, documents: [notices/doubao-0.LICENSE.txt] }
+stepfun: { license: Apache-2.0, documents: [notices/stepfun-0.LICENSE.txt] }
+yi: { license: Apache-2.0, modelCard: notices/yi.model-card.md }
+mimo: { license: MIT, modelCard: notices/mimo.model-card.md }
+sensenova: { license: Apache-2.0, modelCard: notices/sensenova.model-card.md }
+baichuan: { license: Baichuan2 Community License, documents: [notices/baichuan-0.LICENSE.pdf] }
+internlm: { license: Apache-2.0, documents: [notices/internlm-0.LICENSE.txt] }
+cohere:
+  license: CC-BY-NC-4.0
+  documents: [notices/cohere.LICENSE.txt]
+  review: 随包仅有通用许可正文，尚未核实发布方对该词表的授权声明。
+gemini: { license: Apache-2.0, documents: [notices/gemini.LICENSE] }
+grok: { license: Apache-2.0, documents: [notices/grok.LICENSE] }
+ai21-j2: { license: Apache-2.0, documents: [notices/ai21-j2.LICENSE] }
+llama: { license: Llama 3.2 Community License, documents: [notices/llama.LICENSE] }
+claude-legacy: { license: MIT, documents: [notices/claude-legacy.LICENSE] }
+kimi: { license: Modified MIT, documents: [notices/kimi.LICENSE, notices/kimi.THIRD_PARTY_NOTICES.md] }

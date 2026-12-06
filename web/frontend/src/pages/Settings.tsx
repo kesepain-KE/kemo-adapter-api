@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { Check, ChevronRight, RefreshCw, RotateCw, Save } from 'lucide-react'
 import { api, useAction, useConsole } from '../console'
 import type { Entity } from '../console'
@@ -6,6 +6,9 @@ import { PageHeader, Toggle, useToast } from '../components/UI'
 import { ErrorBar, Field } from '../components/Form'
 import { getLanguage, languages, setLanguage, t } from '../i18n'
 import { Select } from '../components/Select'
+import { AboutSettings, DeveloperSettings } from './AboutSettings'
+
+const LicensesSettings = lazy(() => import('./LicensesSettings'))
 
 const groups: Record<string, string[][]> = {
   preferences: [['language', '显示语言']],
@@ -19,6 +22,11 @@ const groups: Record<string, string[][]> = {
     ['process', '进程管理'],
     ['version', '版本信息'],
   ],
+  about: [
+    ['about', '关于'],
+    ['licenses', '开源许可'],
+    ['developer', '开发者介绍'],
+  ],
 }
 
 export default function Settings() {
@@ -26,9 +34,9 @@ export default function Settings() {
   const [tab, setTab] = useState('preferences')
   const [visited, setVisited] = useState(['preferences'])
   const [selected, setSelected] = useState<Record<string, string>>({
-    preferences: 'language', gateway: 'runtime', prompt: 'global', system: 'process',
+    preferences: 'language', gateway: 'runtime', prompt: 'global', system: 'process', about: 'about',
   })
-  const tabs = [['preferences', '界面偏好'], ['gateway', '网关配置'], ['prompt', '最高系统提示词'], ['system', '系统维护']]
+  const tabs = [['preferences', '界面偏好'], ['gateway', '网关配置'], ['prompt', '最高系统提示词'], ['system', '系统维护'], ['about', '关于']]
   return <div className="page settings-page"><PageHeader title="设置" />
     <div className="page-tabs settings-tabs" role="tablist" aria-label={t('设置栏目')}>
       {tabs.map(([id, label]) =>
@@ -45,7 +53,14 @@ export default function Settings() {
         </button>)}
     </nav><div className="settings-panels">{visited.map(id => <div key={id} id={`settings-content-${id}`} role="tabpanel" hidden={tab !== id}
       aria-labelledby={`settings-${id}`} className="settings-content">
-      {id === 'preferences' ? <Preferences /> : id === 'gateway' ? <GatewaySettings section={selected.gateway} /> : id === 'prompt' ? <SystemPrompt /> : <SystemMaintenance section={selected.system} />}
+      {id === 'preferences' && <Preferences />}
+      {id === 'gateway' && <GatewaySettings section={selected.gateway} />}
+      {id === 'prompt' && <SystemPrompt />}
+      {id === 'system' && <SystemMaintenance section={selected.system} />}
+      {id === 'about' && tab === 'about' && (
+        selected.about === 'licenses' ? <Suspense fallback={<p role="status">{t('正在加载')}</p>}><LicensesSettings /></Suspense> :
+          selected.about === 'developer' ? <DeveloperSettings /> : <AboutSettings />
+      )}
     </div>)}</div></div>
   </div>
 }

@@ -6,7 +6,7 @@ import { t } from './i18n'
 export type Entity = Record<string, any>
 export interface ConsoleData {
   revision: string; key_revision: string
-  version: Entity; runtime: Entity; health: Record<string, number>; startup: Entity
+  version: Entity; protocol_version: string; runtime: Entity; health: Record<string, number>; startup: Entity
   resources: { running: Record<string, Entity>; restart_required: boolean }
   credential_health: Record<string, Record<string, Entity>>
   upstreams: Entity[]; models: Entity[]; deployments: Entity[]; keys: Entity[]
