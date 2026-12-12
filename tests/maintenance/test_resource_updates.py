@@ -26,7 +26,7 @@ pytestmark = pytest.mark.skipif(GIT is None, reason="git executable is required"
 
 def _project(tmp_path, monkeypatch):
     seed, local, _ = _repository(tmp_path)
-    for name in ("gateway", "core", "vendor", "templates", "update"):
+    for name in ("gateway", "core", "storage", "vendor", "templates", "update"):
         # These tests build catalogs, not tokenizers. Preserve tokenizer
         # manifests but avoid copying vocabularies into every temporary Git repo.
         shutil.copytree(PROJECT_ROOT / name, seed / name,
