@@ -1,9 +1,9 @@
-import { cloneElement, useEffect, useState } from 'react'
+import { cloneElement, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useNavigate } from 'react-router-dom'
 import { ChevronLeft, ChevronRight } from 'lucide-react'
 import { ActivityCalendar } from 'react-activity-calendar'
-import { api } from '../console'
+import { api, useConsole } from '../console'
 import type { Entity } from '../console'
 import { PageHeader } from '../components/UI'
 import { Empty, ErrorBar } from '../components/Form'
@@ -18,6 +18,7 @@ interface Activity {
   timezone: string; today: string; start: string; end: string
   days?: ActivityBucket[]; hours?: ActivityBucket[]
 }
+type ActivityRefresh = { poll: number; manual: number }
 
 const dateValue = (value: string) => new Date(`${value}T12:00:00Z`)
 const number = (value: number | null) => value == null ? '—' : value.toLocaleString(getLanguage())
@@ -31,19 +32,31 @@ function bucketTooltip(bucket: ActivityBucket, target: Element) {
     top: above ? rect.top - 10 : rect.bottom + 10, above }
 }
 
-function RequestActivity({ refresh }: { refresh: number }) {
+function RequestActivity({ refresh }: { refresh: ActivityRefresh | null }) {
   const [granularity, setGranularity] = useState<'day' | 'hour'>('day')
   const [anchor, setAnchor] = useState('')
-  const [activity, setActivity] = useState<Activity | null>(null)
+  const [result, setResult] = useState<{ query: string; data: Activity } | null>(null)
   const [error, setError] = useState('')
   const [tooltip, setTooltip] = useState<ReturnType<typeof bucketTooltip> | null>(null)
+  const lastManual = useRef(0)
+  const ready = refresh !== null
+  const poll = anchor ? 0 : refresh?.poll ?? 0
+  const manual = refresh?.manual ?? 0
+  const query = `period=${granularity === 'day' ? '26w' : 'week'}&granularity=${granularity}${anchor ? `&date=${anchor}` : ''}`
+  const activity = result?.query === query ? result.data : null
   useEffect(() => {
+    if (!ready) return
     const controller = new AbortController()
-    setError(''); setActivity(null); setTooltip(null)
-    api<Activity>(`/diagnostics/activity?period=${granularity === 'day' ? '26w' : 'week'}&granularity=${granularity}${anchor ? `&date=${anchor}` : ''}`, { signal: controller.signal })
-      .then(setActivity).catch(cause => { if (!controller.signal.aborted) setError(cause.message) })
+    const force = manual !== lastManual.current
+    lastManual.current = manual
+    setError('')
+    api<Activity>(`/diagnostics/activity?${query}${force ? '&refresh=true' : ''}`, { signal: controller.signal })
+      .then(data => {
+        if (controller.signal.aborted) return
+        setResult({ query, data }); setTooltip(null)
+      }).catch(cause => { if (!controller.signal.aborted) setError(cause.message) })
     return () => controller.abort()
-  }, [granularity, anchor, refresh])
+  }, [query, ready, poll, manual])
   useEffect(() => {
     const close = () => setTooltip(null)
     const scroll = () => setTooltip(current => current && bucketTooltip(current.bucket, current.target))
@@ -72,10 +85,17 @@ function RequestActivity({ refresh }: { refresh: number }) {
   const label = activity ? `${formatDate(activity.start, { year: 'numeric', month: 'short', day: 'numeric' })} – ${formatDate(activity.end, { year: 'numeric', month: 'short', day: 'numeric' })}` : ''
 
   function move(direction: number) {
+    const length = granularity === 'day' ? 182 : 7
+    const nextEnd = dateValue(activity!.end)
+    nextEnd.setUTCDate(nextEnd.getUTCDate() + direction * length)
+    setTooltip(null)
+    if (direction > 0 && nextEnd.toISOString().slice(0, 10) >= activity!.today) {
+      setAnchor('')
+      return
+    }
     const date = dateValue(activity!.start)
-    date.setUTCDate(date.getUTCDate() + direction * (granularity === 'day' ? 182 : 7))
     // The daily range ends in the week containing its anchor.
-    if (granularity === 'day') date.setUTCDate(date.getUTCDate() + 175)
+    date.setUTCDate(date.getUTCDate() + direction * length + (granularity === 'day' ? 175 : 0))
     setAnchor(date.toISOString().slice(0, 10))
   }
 
@@ -109,7 +129,7 @@ function RequestActivity({ refresh }: { refresh: number }) {
         {([['day', '按天'], ['hour', '按小时']] as const).map(([value, label]) =>
           <button key={value} role="tab" aria-selected={granularity === value} onClick={() => {
             if (granularity === value) return
-            setActivity(null); setTooltip(null); setGranularity(value); setAnchor('')
+            setTooltip(null); setGranularity(value); setAnchor('')
           }}>{t(label)}</button>)}
       </div>
     </div>
@@ -120,7 +140,7 @@ function RequestActivity({ refresh }: { refresh: number }) {
           <span>{t(granularity === 'day' ? '26 周 · 每格一天' : '一周 · 每格一小时')} · {t('调用次数')} {number(buckets.reduce((sum, bucket) => sum + bucket.calls, 0))}</span>
         </div><div className="activity-navigation">
           <button className="icon-btn" aria-label={t('上一时段')} onClick={() => move(-1)}><ChevronLeft size={15} /></button>
-          <button className="btn btn-sm" disabled={!!current} onClick={() => setAnchor('')}>{t('当前时段')}</button>
+          <button className="btn btn-sm" disabled={!!current} onClick={() => { setTooltip(null); setAnchor('') }}>{t('当前时段')}</button>
           <button className="icon-btn" disabled={activity.end >= activity.today}
             aria-label={t('下一时段')} onClick={() => move(1)}><ChevronRight size={15} /></button>
         </div></div>
@@ -166,26 +186,28 @@ function RequestActivity({ refresh }: { refresh: number }) {
 
 export default function Dashboard() {
   const navigate = useNavigate()
+  const { dashboardPoll } = useConsole()
   const [period, setPeriod] = useState('today')
-  const [refresh, setRefresh] = useState(0)
-  const [overview, setOverview] = useState<Entity | null>(null)
+  const [manual, setManual] = useState(0)
+  const [result, setResult] = useState<{ period: string; data: Entity } | null>(null)
+  const [activityRefresh, setActivityRefresh] = useState<ActivityRefresh | null>(null)
   const [error, setError] = useState('')
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      if (!document.hidden) setRefresh(count => count + 1)
-    }, 60_000)
-    return () => window.clearInterval(timer)
-  }, [])
-  useEffect(() => {
     const controller = new AbortController()
-    setOverview(null); setError('')
-    api(`/diagnostics/usage?period=${period}`, { signal: controller.signal })
-      .then(setOverview).catch(cause => { if (!controller.signal.aborted) setError(cause.message) })
+    setError('')
+    api<Entity>(`/diagnostics/usage?period=${period}`, { signal: controller.signal })
+      .then(data => { if (!controller.signal.aborted) setResult({ period, data }) })
+      .catch(cause => { if (!controller.signal.aborted) setError(cause.message) })
+      .finally(() => {
+        if (!controller.signal.aborted) setActivityRefresh(current =>
+          current?.poll === dashboardPoll && current.manual === manual ? current : { poll: dashboardPoll, manual })
+      })
     return () => controller.abort()
-  }, [period, refresh])
+  }, [period, manual, dashboardPoll])
+  const overview = result?.period === period ? result.data : null
   const metrics = overview?.summary
   return <div className="page"><PageHeader title="总览"
-    actions={<><button className="btn" onClick={() => setRefresh(count => count + 1)}>{t('刷新')}</button><button className="btn btn-primary" onClick={() => navigate('/upstreams')}>{t('管理上游')}</button></>} />
+    actions={<><button className="btn" onClick={() => setManual(count => count + 1)}>{t('刷新')}</button><button className="btn btn-primary" onClick={() => navigate('/upstreams')}>{t('管理上游')}</button></>} />
     <ErrorBar error={error} />
     <div className="toolbar dashboard-range"><div className="segmented" role="tablist" aria-label={t('数据范围')}>
       {[['today', '当天'], ['24h', '24 小时'], ['7d', '7 天'], ['30d', '30 天'], ['all', '总数据']].map(([value, label]) =>
@@ -197,6 +219,6 @@ export default function Dashboard() {
       [t('缓存命中率'), rate(metrics?.cache_hit_rate ?? null), t('按已知输入 Token 加权')],
       [t('成功率'), rate(metrics?.success_rate ?? null), metrics ? `${t('成功')} ${number(metrics.successful)} / ${number(metrics.finished)}` : '—'],
     ].map(([label, value, foot]) => <div className="stat-card" key={label}><div className="stat-label">{label}</div><div className="stat-value">{value}</div><div className="stat-foot">{foot}</div></div>)}</div>
-    <RequestActivity refresh={refresh} />
+    <RequestActivity refresh={activityRefresh} />
   </div>
 }

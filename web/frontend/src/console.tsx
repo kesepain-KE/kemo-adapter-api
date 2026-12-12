@@ -42,6 +42,7 @@ export async function api<T = any>(path: string, init: RequestInit = {}): Promis
 
 interface ConsoleState {
   data: ConsoleData | null; error: Error | null
+  dashboardPoll: number
   refresh: () => Promise<void>
   mutate: (path: string, method: string, value?: Entity, key?: boolean, expectedRevision?: string) => Promise<any>
 }
@@ -56,9 +57,11 @@ function writesCatalogList(path: string, method: string) {
 const Context = createContext<ConsoleState>(null!)
 export function ConsoleProvider({ children }: { children: ReactNode }) {
   const { pathname } = useLocation()
-  const refreshInterval = pathname === '/' ? 60000 : 15000
+  const dashboard = pathname === '/'
+  const refreshInterval = dashboard ? 60_000 : 15_000
   const [data, setData] = useState<ConsoleData | null>(null)
   const [error, setError] = useState<Error | null>(null)
+  const [dashboardPoll, setDashboardPoll] = useState(0)
   const [notice, setNotice] = useState('')
   const activeWrite = useRef<CatalogWrite | null>(null)
   const readId = useRef(0)
@@ -89,11 +92,17 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     void refresh().catch(() => {})
   }, [refresh])
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void refresh().catch(() => {})
-    }, refreshInterval)
-    return () => window.clearInterval(timer)
-  }, [refresh, refreshInterval])
+    let active = true
+    let timer = window.setTimeout(poll, refreshInterval)
+    async function poll() {
+      if (!document.hidden) {
+        await refresh().catch(() => {})
+        if (active && dashboard && !document.hidden) setDashboardPoll(count => count + 1)
+      }
+      if (active) timer = window.setTimeout(poll, refreshInterval)
+    }
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [dashboard, refresh, refreshInterval])
   const mutate = async (path: string, method: string, value: Entity = {}, key = false, expectedRevision?: string) => {
     if (!data) throw new Error(t('正在加载'))
     if (activeWrite.current) throw new Error(t('正在同步'))
@@ -122,7 +131,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     await refresh().catch(() => {})
     return result
   }
-  return <Context.Provider value={{ data, error, refresh, mutate }}>
+  return <Context.Provider value={{ data, error, dashboardPoll, refresh, mutate }}>
     {children}
     {notice && <div className="toast-wrap" role="status"><span className="toast">{notice}</span></div>}
   </Context.Provider>
