@@ -139,7 +139,7 @@ plugin.ui.resize 接收 `{height: 数值}`，宿主将高度限制在 320–2000
 {"schema_version":1,"plugins":[{"id":"my_plugin","name":"My Provider","version":"1.0.0","category":"provider_extension","author":"Example","summary":"Actual source","url":"https://example.com/my-plugin.zip","sha256":"64 个小写十六进制字符"}]}
 ```
 
-每源 2 MiB / 500 条，固定版本及摘要，下载不执行源站代码。当前为摘要验证，无签名信任链，界面明确显示 unsigned。
+每源 2 MiB / 500 条，固定版本及摘要，下载不执行源站代码。目录只返回 `compatibility` 与当前网关版本匹配的条目；安装时仍以包内清单复核兼容性、身份与摘要。当前为摘要验证，无签名信任链，界面明确显示 unsigned。
 
 ## CLI 示例与兼容
 
