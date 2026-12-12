@@ -67,9 +67,11 @@ async def diagnostic_usage(request: Request, period: Literal["today", "24h", "7d
 async def diagnostic_activity(request: Request, period: Literal["week", "month", "26w"] = "month",
                               granularity: Literal["day", "hour"] = "day",
                               day: date | None = Query(default=None, alias="date"),
+                              refresh: bool = False,
                               _: Principal = Depends(require_admin)):
     return await asyncio.to_thread(request_activity, request.app.state.registry.store, period,
-                                   request.app.state.settings.statistics_timezone, granularity=granularity, day=day)
+                                    request.app.state.settings.statistics_timezone, granularity=granularity,
+                                    day=day, refresh=refresh)
 
 
 @router.get("/system/terminal-logs")

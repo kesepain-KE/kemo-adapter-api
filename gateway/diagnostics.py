@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from calendar import monthrange
+from concurrent.futures import Future
 from copy import deepcopy
 from datetime import datetime, time, timedelta, timezone
 from functools import lru_cache
 import re
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -186,7 +188,11 @@ def usage_overview(store, period, timezone_name, *, now=None, display_currency="
     return {**header, **result}
 
 
-def request_activity(store, period, timezone_name, *, granularity="day", day=None, now=None):
+# Keep repeat views cheap, while letting the 60-second console poll see new traffic.
+_ACTIVITY_FRESH_SECONDS = 45
+
+
+def request_activity(store, period, timezone_name, *, granularity="day", day=None, now=None, refresh=False):
     now = now or datetime.now(timezone.utc)
     zone = ZoneInfo(timezone_name)
     local_now = now.astimezone(zone)
@@ -201,9 +207,55 @@ def request_activity(store, period, timezone_name, *, granularity="day", day=Non
         if period == "26w":
             start -= timedelta(weeks=25)
     end = start + timedelta(days=length)
-    dates = [(start + timedelta(days=index)).isoformat() for index in range(length)]
-    buckets = {(date, hour): new_metrics()
-               for date in dates for hour in (range(24) if granularity == "hour" else (None,))}
+    until = now.astimezone(timezone.utc).isoformat()
+    key = (period, granularity, timezone_name, start, end)
+    snapshot = _cached_activity(store, key, until, refresh)
+    today = today.isoformat()
+    return {
+        "period": period, "granularity": granularity, "timezone": timezone_name, "today": today,
+        "start": start.isoformat(), "end": (end - timedelta(days=1)).isoformat(),
+        "hours" if granularity == "hour" else "days": [
+            {**bucket, "future": bucket["date"] > today or (
+                bucket["date"] == today and "hour" in bucket and bucket["hour"] > local_now.hour)}
+            for bucket in snapshot
+        ],
+    }
+
+
+def _cached_activity(store, key, until, refresh):
+    with store._activity_lock:
+        cached = None if refresh else store._activity_cache.get(key)
+        if cached is not None and cached["until"] > until:
+            cached = None
+        if cached is not None and monotonic() < cached["fresh_until"]:
+            return cached["buckets"]
+        working = store._activity_loads.get(key)
+        if working is None:
+            store._activity_loads[key] = future = Future()
+    if working is not None:
+        snapshot = working.result()
+        if snapshot["until"] <= until:
+            return deepcopy(snapshot["buckets"])
+        return _activity_snapshot(store, key, until, None)["buckets"]
+    try:
+        snapshot = _activity_snapshot(store, key, until, cached)
+        with store._activity_lock:
+            store._activity_cache.put(key, snapshot)
+    except BaseException as error:
+        future.set_exception(error)
+        raise
+    finally:
+        with store._activity_lock:
+            del store._activity_loads[key]
+    future.set_result(snapshot)
+    return deepcopy(snapshot["buckets"])
+
+
+def _activity_snapshot(store, key, until, cached):
+    _, granularity, timezone_name, start, end = key
+    zone = ZoneInfo(timezone_name)
+    since = datetime.combine(start, time.min, zone).astimezone(timezone.utc).isoformat()
+    before = datetime.combine(end, time.min, zone).astimezone(timezone.utc).isoformat()
     query = """SELECT a.started_at,a.status,a.latency_ms,a.first_token_ms,
         u.body AS usage,u.source,c.cost,c.currency FROM attempts a
         LEFT JOIN usage_evidence u USING(request_id,attempt_no)
@@ -211,26 +263,30 @@ def request_activity(store, period, timezone_name, *, granularity="day", day=Non
         WHERE (a.log_type='request' OR a.log_type IS NULL)
         AND a.started_at>=? AND a.started_at<? AND a.started_at<=?
         ORDER BY a.started_at"""
-    params = (
-        datetime.combine(start, time.min, zone).astimezone(timezone.utc).isoformat(),
-        datetime.combine(end, time.min, zone).astimezone(timezone.utc).isoformat(),
-        now.astimezone(timezone.utc).isoformat(),
-    )
     with store._lock:
-        rows = store._db.execute(query, params).fetchall()
+        db = store._db
+        version = [db.total_changes, db.execute("PRAGMA data_version").fetchone()[0]]
+        # Revalidate expired snapshots without scanning usage when the database is unchanged.
+        if cached is not None and cached["version"] == version and db.execute("""SELECT 1 FROM attempts
+            WHERE started_at>? AND started_at<=? AND started_at>=? AND started_at<?
+            AND (log_type='request' OR log_type IS NULL) LIMIT 1""",
+            (cached["until"], until, since, before),
+        ).fetchone() is None:
+            return {**cached, "until": until, "fresh_until": monotonic() + _ACTIVITY_FRESH_SECONDS}
+        rows = db.execute(query, (since, before, until)).fetchall()
+    dates = [(start + timedelta(days=index)).isoformat() for index in range((end - start).days)]
+    # A repeated DST hour shares one local clock bucket.
+    buckets = {(date, hour): new_metrics()
+               for date in dates for hour in (range(24) if granularity == "hour" else (None,))}
     for row in rows:
         at = datetime.fromisoformat(row["started_at"]).astimezone(zone)
         bucket = (at.date().isoformat(), at.hour if granularity == "hour" else None)
         usage = _usage_scalars(row["usage"])
         accumulate(buckets[bucket], row, usage)
     return {
-        "period": period, "granularity": granularity, "timezone": timezone_name, "today": today.isoformat(),
-        "start": start.isoformat(), "end": (end - timedelta(days=1)).isoformat(),
-        # Hourly charts group by local clock hour; a repeated DST hour shares one cell.
-        "hours" if granularity == "hour" else "days": [
+        "version": version, "until": until, "fresh_until": monotonic() + _ACTIVITY_FRESH_SECONDS,
+        "buckets": [
             {"date": date, **({"hour": hour} if hour is not None else {}),
-             "future": date > today.isoformat() or (
-                 date == today.isoformat() and hour is not None and hour > local_now.hour),
              **finish(metrics)}
             for (date, hour), metrics in buckets.items()
         ],

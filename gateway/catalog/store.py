@@ -19,6 +19,7 @@ import yaml
 from .domain import Catalog
 from .model_names import public_model_name
 from gateway.auth import legacy_scheme
+from storage.read_cache import ReadCache
 
 
 # 失败详情保留下限：故障排查窗口通常跨天，24 小时不足以复盘。
@@ -82,6 +83,9 @@ class Store:
         self._db = sqlite3.connect(self.path, check_same_thread=False, timeout=10)
         self._db.row_factory = sqlite3.Row
         self._lock = threading.RLock()
+        self._activity_lock = threading.Lock()
+        self._activity_cache = ReadCache(ttl_seconds=300, max_entries=32)
+        self._activity_loads = {}
         self.detail_retention_hours = detail_retention_hours
         self._next_details_cleanup = 0
         self._db.executescript("""

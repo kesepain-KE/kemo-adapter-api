@@ -1,5 +1,6 @@
 from datetime import date, datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
+import sqlite3
 from threading import Event
 
 import pytest
@@ -373,9 +374,101 @@ def test_activity_requires_admin_and_validates_ranges_granularity_and_dates(tmp_
         assert response.status_code == 200 and len(response.json()["days"]) == 182
         response = client.get(path + "?period=week&granularity=hour", headers=ADMIN_HEADERS)
         assert response.status_code == 200 and len(response.json()["hours"]) == 168
+        now = datetime.now(timezone.utc)
+        record(app.state.registry.store, "after-cache", now, usage={"total_tokens": 21})
+        query = path + "?period=week&granularity=hour"
+        refreshed = client.get(query + "&refresh=true", headers=ADMIN_HEADERS)
+        assert sum(hour["calls"] for hour in refreshed.json()["hours"]) == 1
+        assert client.get(query, headers=ADMIN_HEADERS).json() == refreshed.json()
         assert client.get(path + "?period=year", headers=ADMIN_HEADERS).status_code == 422
         assert client.get(path + "?granularity=minute", headers=ADMIN_HEADERS).status_code == 422
         assert client.get(path + "?date=2026-02-30", headers=ADMIN_HEADERS).status_code == 422
+
+
+def test_activity_cache_revalidates_without_rescanning_and_keeps_response_clock_current(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    tick = 0
+    monkeypatch.setattr(diagnostics, "monotonic", lambda: tick)
+    now = datetime(2026, 11, 3, 10, 59, 58, tzinfo=timezone.utc)
+    query = {"granularity": "hour", "day": now.date()}
+    statements = []
+    try:
+        record(store, "usd", now, cost=.25, usage={"total_tokens": 0})
+        record(store, "eur", now, cost=.5, currency="EUR", status="failed")
+        record(store, "probe", now, log_type="capability-probe")
+        store._db.set_trace_callback(statements.append)
+        first = request_activity(store, "week", "UTC", now=now, **query)
+        assert first["hours"][35]["future"] is True
+        assert first["hours"][34]["costs"] == {"USD": .25, "EUR": .5}
+        assert first["hours"][34]["total_tokens"] == 0
+
+        statements.clear()
+        later = now + timedelta(seconds=4)
+        cached = request_activity(store, "week", "UTC", now=later, **query)
+        assert cached["hours"][35]["future"] is False
+        assert statements == []
+        cached["hours"][34]["costs"]["EUR"] = 0
+
+        tick += 60
+        revalidated = request_activity(store, "week", "UTC", now=later, **query)
+        assert revalidated["hours"][34]["costs"] == {"USD": .25, "EUR": .5}
+        assert not any("LEFT JOIN usage_evidence" in sql for sql in statements)
+        assert revalidated == request_activity(store, "week", "UTC", now=later, refresh=True, **query)
+
+        with sqlite3.connect(store.path) as db:
+            db.execute("UPDATE attempts SET status='cancelled' WHERE request_id='usd'")
+        db.close()
+        tick += 60
+        updated = request_activity(store, "week", "UTC", now=later, **query)
+        assert updated["hours"][34]["success_rate"] == 0
+        assert updated["hours"][34]["calls"] == 2
+
+        explicit = request_activity(store, "week", "UTC", now=later, **query)
+        implicit = request_activity(store, "week", "UTC", now=later, granularity="hour")
+        assert implicit == explicit
+        assert request_activity(store, "week", "UTC", now=later)["days"][1]["calls"] == 2
+        assert request_activity(store, "week", "Asia/Shanghai", now=later, **query)["hours"][42]["calls"] == 2
+        assert not any(bucket["calls"] for bucket in request_activity(
+            store, "week", "UTC", now=later, day=now.date() - timedelta(days=7),
+        )["days"])
+    finally:
+        store.close()
+
+
+def test_activity_concurrent_misses_join_one_full_query(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    now = datetime.now(timezone.utc)
+    record(store, "attempt", now, usage={"total_tokens": 21})
+    statements = []
+    store._db.set_trace_callback(statements.append)
+    aggregating, waiting, release = Event(), Event(), Event()
+    accumulate = diagnostics.accumulate
+
+    class ObservedFuture(diagnostics.Future):
+        def result(self, *args, **kwargs):
+            waiting.set()
+            return super().result(*args, **kwargs)
+
+    def pause(*args):
+        aggregating.set()
+        assert release.wait(5)
+        return accumulate(*args)
+
+    monkeypatch.setattr(diagnostics, "Future", ObservedFuture)
+    monkeypatch.setattr(diagnostics, "accumulate", pause)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(request_activity, store, "26w", "UTC", now=now)
+            try:
+                assert aggregating.wait(3)
+                second = pool.submit(request_activity, store, "26w", "UTC", now=now)
+                assert waiting.wait(3)
+            finally:
+                release.set()
+            assert first.result(timeout=3) == second.result(timeout=3)
+        assert sum("LEFT JOIN usage_evidence" in sql for sql in statements) == 1
+    finally:
+        store.close()
 
 
 def test_hourly_activity_uses_local_clock_and_preserves_weighted_metrics(tmp_path):
