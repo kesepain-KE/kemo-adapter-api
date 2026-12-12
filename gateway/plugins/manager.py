@@ -12,6 +12,7 @@ from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import jsonschema
+from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
 from core.restart_control import atomic_json
@@ -350,9 +351,11 @@ class AdvancedPluginManager:
                 for row in value["plugins"]:
                     checked = CatalogEntry.model_validate(row)
                     Version(checked.version)
+                    supported = SpecifierSet(checked.compatibility)
                     if any(not isinstance(item, str) or len(item) > 100 for item in checked.capabilities):
                         raise ValueError("invalid capability tag")
-                    rows.append({**checked.model_dump(mode="json"), "source_id": source["id"], "source_name": source["name"]})
+                    if Version(self.version) in supported:
+                        rows.append({**checked.model_dump(mode="json"), "source_id": source["id"], "source_name": source["name"]})
                 items.extend(rows)
             except (PluginError, ValueError, TypeError, KeyError):
                 errors.append({"source_id": source["id"], "message": "插件索引不可用或格式无效"})

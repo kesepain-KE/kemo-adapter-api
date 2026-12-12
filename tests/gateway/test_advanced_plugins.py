@@ -391,6 +391,9 @@ def test_real_http_catalog_preview_install_and_digest_validation(tmp_path, monke
     resources["/plugin.zip"] = content
     rows = [{"id": "local_text", "name": "Local text", "version": "1.0.0", "category": "provider_extension",
              "url": base + "/plugin.zip", "sha256": hashlib.sha256(content).hexdigest()}]
+    rows.extend({**rows[0], "id": identity, "compatibility": compatibility} for identity, compatibility in (
+        ("future_text", ">=2.3.0,<3.0.0"), ("legacy_text", "<2.0.0"),
+    ))
     resources["/index.json"] = json.dumps({"schema_version": 1, "plugins": rows}).encode()
     try:
         with instance(tmp_path, monkeypatch) as (client, app):
@@ -400,7 +403,7 @@ def test_real_http_catalog_preview_install_and_digest_validation(tmp_path, monke
                                       "allow_private_network": True}]} })
             assert updated.status_code == 200, updated.text
             catalog = client.get("/admin/api/advanced-plugins/catalog")
-            assert catalog.status_code == 200 and len(catalog.json()["items"]) == 1, catalog.text
+            assert catalog.status_code == 200 and [item["id"] for item in catalog.json()["items"]] == ["local_text"], catalog.text
             value = {"source_id": "local-test", "id": "local_text", "version": "1.0.0"}
             mutation = {"expected_revision": inventory(client)["revision"], "value": value}
             preview = client.post("/admin/api/advanced-plugins/catalog/preview", json=mutation)
