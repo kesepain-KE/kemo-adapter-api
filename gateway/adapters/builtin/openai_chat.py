@@ -134,7 +134,11 @@ class OpenAIChat(DiscoverableAdapter):
         if reason in {"length", "content_filter"}:
             status = "incomplete"
             incomplete = {"reason": "output_truncated" if reason == "length" else "content_filtered"}
-        if not output and status == "completed":
+        has_visible_output = any(
+            item.get("type") == "message" or item.get("type") == "tool_call"
+            for item in output
+        )
+        if not has_visible_output and status in {"completed", "requires_action"}:
             status, incomplete = "incomplete", {"reason": "empty_output"}
         return ProviderResult(status=status, output=output, usage=usage,
                               provider_response_id=provider_id, incomplete_details=incomplete)

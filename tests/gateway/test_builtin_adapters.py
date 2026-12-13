@@ -870,3 +870,27 @@ def test_runtime_registers_new_builtins():
         "openai-video", "openai-files", "gemini-speech", "gemini-video",
         "kemo-v2", "kemo-v1",
     }
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_openai_chat_reasoning_only_is_incomplete_not_completed(stream):
+    def handler(_):
+        if stream:
+            return sse(
+                {"id": "reasoning-only", "choices": [{"index": 0, "delta": {"reasoning_content": "think"}}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5}},
+            )
+        return httpx.Response(200, json=chat_response(
+            id="reasoning-only",
+            choices=[{"index": 0, "message": {"role": "assistant", "content": "", "reasoning_content": "think"}, "finish_reason": "stop"}],
+        ))
+
+    result = invoke(OpenAIChat, handler, stream=stream)
+    if stream:
+        assert result[-1].kind == Kind.INCOMPLETE
+        result = result[-1].result
+    assert result.status == "incomplete"
+    assert result.incomplete_details == {"reason": "empty_output"}
+    assert [item["type"] for item in result.output] == ["reasoning"]
+    assert result.output[0]["content"] == "think"
