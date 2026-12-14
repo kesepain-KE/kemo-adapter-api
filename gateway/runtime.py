@@ -186,17 +186,18 @@ class Router:
                 }
         return result
 
-    def _unavailable_error(self, generation, candidates, reason):
+    def _unavailable_error(self, generation, candidates, reason, *, eligible=None):
         now = time.monotonic()
         ready_at = []
         for deployment in candidates:
             upstream = generation.upstreams[deployment.upstream_id]
             deployment_until = self._cooldown.get(deployment.id, 0)
             if upstream.auth_scheme == "none":
-                ready_at.append(deployment_until)
+                if eligible is None or (deployment.id, None) in eligible:
+                    ready_at.append(deployment_until)
                 continue
             for credential in upstream.credentials:
-                if not credential.enabled:
+                if not credential.enabled or (eligible is not None and (deployment.id, credential.id) not in eligible):
                     continue
                 health = self._credential_health.get((upstream.id, credential.id), {})
                 credential_until = health.get("until", 0) if health.get("encrypted") == credential.encrypted else 0
@@ -208,7 +209,7 @@ class Router:
                                    else "模型路由冷却中，请稍后重试")
         return error
 
-    def _revive_earliest_credential(self, generation, candidates):
+    def _revive_earliest_credential(self, generation, candidates, *, eligible=None):
         now, cooling = time.monotonic(), []
         for deployment in candidates:
             upstream = generation.upstreams[deployment.upstream_id]
@@ -220,7 +221,8 @@ class Router:
                 health = self._credential_health.get((upstream.id, credential.id), {})
                 if health.get("encrypted") != credential.encrypted or health.get("until", 0) <= now:
                     return None
-                cooling.append((health["until"], deployment, upstream, credential))
+                if eligible is None or (deployment.id, credential.id) in eligible:
+                    cooling.append((health["until"], deployment, upstream, credential))
         if not cooling:
             return None
         _, deployment, upstream, credential = min(cooling, key=lambda item: item[0])
@@ -229,10 +231,13 @@ class Router:
         self._cooldown.pop(deployment.id, None)
         return deployment, upstream, credential
 
-    def plan(self, route, context):
+    @staticmethod
+    def _candidates(route):
         generation = route.generation
-        candidates = [d for d in generation.deployments if d.public_model == route.model and d.enabled
-                      and generation.upstreams[d.upstream_id].enabled]
+        return [d for d in generation.deployments if d.public_model == route.model and d.enabled
+                and generation.upstreams[d.upstream_id].enabled]
+
+    def _ordered_paths(self, generation, candidates):
         for deployment in candidates:
             upstream = generation.upstreams[deployment.upstream_id]
             if upstream.auth_scheme != "none" and sum(c.enabled for c in upstream.credentials) == 1:
@@ -250,6 +255,20 @@ class Router:
                 if upstream.auth_scheme == "none":
                     credentials = [None]
                 plan.extend((selected, upstream, c) for c in credentials)
+        return plan, available
+
+    def _admit(self, route, context, deployments, max_attempts):
+        try:
+            self.keys.admit(context, route.generation.models[route.model], deployments, max_attempts)
+        except KeyPolicyError as exc:
+            from core.models import ErrorObject
+            raise ProviderException(ErrorObject(type="rate_limit_error", code="RATE_LIMITED",
+                                                message=str(exc), retryable=False)) from None
+
+    def plan(self, route, context):
+        generation = route.generation
+        candidates = self._candidates(route)
+        plan, available = self._ordered_paths(generation, candidates)
         if not plan:
             revived = self._revive_earliest_credential(generation, candidates)
             if revived is None:
@@ -257,12 +276,7 @@ class Router:
                 raise self._unavailable_error(generation, candidates, reason)
             plan = [revived]
             available = [revived[0]]
-        try:
-            self.keys.admit(context, generation.models[route.model], available, generation.options.max_attempts)
-        except KeyPolicyError as exc:
-            from core.models import ErrorObject
-            raise ProviderException(ErrorObject(type="rate_limit_error", code="RATE_LIMITED",
-                                                message=str(exc), retryable=False)) from None
+        self._admit(route, context, available, generation.options.max_attempts)
         return plan[:generation.options.max_attempts]
 
     def headers(self, generation, upstream, credential):
@@ -298,35 +312,65 @@ class Router:
             if credential is None or sum(c.enabled for c in upstream.credentials) > 1:
                 self._cooldown[deployment.id] = time.monotonic() + generation.options.cooldown_seconds
 
+    def _native_scopes(self, generation, candidates, context, envelope):
+        scopes = {}
+        for deployment in candidates:
+            upstream = generation.upstreams[deployment.upstream_id]
+            if not deepseek_replay.profile_enabled(upstream):
+                continue
+            credentials = ((None,) if upstream.auth_scheme == "none"
+                           else (credential for credential in upstream.credentials if credential.enabled))
+            for credential in credentials:
+                credential_id = credential.id if credential else None
+                identity = json.dumps([
+                    generation.revision, context.tenant_id, context.subject_id, context.gateway_key_id,
+                    deployment.id, deployment.upstream_model, upstream.id, upstream.base_url,
+                    credential_id, credential.encrypted if credential else None,
+                ], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                try:
+                    token = self.registry.vault.native_replay_scope(identity)
+                except (ValueError, OSError):
+                    raise deepseek_replay.replay_error("NATIVE_REPLAY_SCOPE_UNAVAILABLE") from None
+                if "scope" not in envelope or hmac.compare_digest(envelope["scope"], token):
+                    scopes[deployment.id, credential_id] = token
+        return scopes
+
     def native_plan(self, route, context, request):
-        """Select one native scope, fail closed on catalog or credential changes."""
+        """Select eligible native paths before capping attempts and reserving admission."""
         envelope = deepseek_replay.request_envelope(request)
         if envelope is None:
             return self.plan(route, context), False
-        capabilities = ModelCapabilities.model_validate_json(route.generation.declarations[route.model])
+        generation = route.generation
+        capabilities = ModelCapabilities.model_validate_json(generation.declarations[route.model])
         if not deepseek_replay.capability_enabled(capabilities.extensions.get(deepseek_replay.KEY)):
             raise deepseek_replay.replay_error("NATIVE_REPLAY_UNSUPPORTED")
-        plan = self.plan(route, context)
-        scoped = []
-        for deployment, upstream, credential in plan:
-            if not deepseek_replay.profile_enabled(upstream):
-                continue
-            identity = json.dumps([
-                route.generation.revision, context.tenant_id, context.subject_id, context.gateway_key_id,
-                deployment.id, deployment.upstream_model, upstream.id, upstream.base_url,
-                credential.id if credential else None, credential.encrypted if credential else None,
-            ], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            try:
-                token = self.registry.vault.native_replay_scope(identity)
-            except (ValueError, OSError):
-                raise deepseek_replay.replay_error("NATIVE_REPLAY_SCOPE_UNAVAILABLE") from None
-            if "scope" not in envelope or hmac.compare_digest(envelope["scope"], token):
-                scoped.append((deployment, upstream, credential, token))
-        if not scoped:
+        candidates = self._candidates(route)
+        scopes = self._native_scopes(generation, candidates, context, envelope)
+        if not scopes:
             raise deepseek_replay.replay_error(
                 "NATIVE_REPLAY_SCOPE_MISMATCH" if "scope" in envelope else "NATIVE_REPLAY_UNAVAILABLE",
             )
-        return scoped, True
+
+        # Keep existing priority, weighted ordering, and credential health
+        # semantics; only eligible paths may consume an attempt or reservation.
+        ordered, available = self._ordered_paths(generation, candidates)
+        if not ordered:
+            revived = self._revive_earliest_credential(generation, candidates, eligible=scopes)
+            if revived is not None:
+                ordered = [revived]
+        scoped = []
+        for deployment, upstream, credential in ordered:
+            if (token := scopes.get((deployment.id, credential.id if credential else None))) is not None:
+                scoped.append((deployment, upstream, credential, token))
+        if not scoped:
+            eligible_deployments = {did for did, _ in scopes}
+            reason = ("NO_UPSTREAM_CREDENTIAL" if any(d.id in eligible_deployments for d in available)
+                      else "NO_HEALTHY_DEPLOYMENT")
+            raise self._unavailable_error(generation, candidates, reason, eligible=scopes)
+        bounded = scoped[:generation.options.max_attempts]
+        deployments = list({entry[0].id: entry[0] for entry in bounded}.values())
+        self._admit(route, context, deployments, len(bounded))
+        return bounded, True
 
     async def call(self, route, method, request, context):
         generation = route.generation

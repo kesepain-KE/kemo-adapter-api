@@ -36,3 +36,18 @@ python -m pytest -q tests/gateway/test_builtin_adapters.py tests/gateway/test_co
 Rollback: disable the opt-in upstream/profile and capability together; use a new
 legacy run without native replay. Do not reuse live native scopes after rollback
 or treat disabling replay as preserving an active thinking chain.
+
+## Scoped routing and admission
+
+A continuation matches the original deployment and credential against the full
+candidate set, not the first `max_attempts` paths. Existing route priority,
+weighted ordering, credential health, cooldown recovery and deployment RPM
+still apply. A valid scope with a cooling route cannot spill into another path;
+a stale or unknown scope is rejected before admission and transport.
+
+Native admission reserves against the unique deployments in the bounded plan
+and the number of paths that plan can actually consider. The existing
+conservative pricing and TPM calculations, response-ID idempotency and
+settlement stay in KeyService. Unmatched or capped-out routes are not priced
+for native requests. Requests without the extension retain their admission
+and retry policy. The public envelope and HMAC identity are unchanged.
