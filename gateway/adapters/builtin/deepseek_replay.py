@@ -174,6 +174,11 @@ def result_extension(scope, output, native_calls):
     reasoning = next((item for item in output if item["type"] == "reasoning"), None)
     message = next((item for item in output if item["type"] == "message"), None)
     tools = [item for item in output if item["type"] == "tool_call"]
+    if reasoning is None and message is not None and not tools and not native_calls:
+        # A valid final message need not be reusable. Emit a scoped handshake
+        # without a turn reference. If a caller actually wants to continue from
+        # this assistant message, messages() will reject unmapped history.
+        return {KEY: {"version": VERSION, "scope": scope, "turns": []}}
     if not reasoning or not reasoning.get("content"):
         raise replay_error("NATIVE_REPLAY_REASONING_MISSING")
     if (message and message.get("refusal") or len(tools) != len(native_calls)

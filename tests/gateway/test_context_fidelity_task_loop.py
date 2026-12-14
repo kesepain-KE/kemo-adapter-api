@@ -13,7 +13,8 @@ KEY = "kemo_context_fidelity"
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_three_request_gateway_native_task_verifier(monkeypatch, stream):
+@pytest.mark.parametrize("final_reasoning", [False, True])
+def test_three_request_gateway_native_task_verifier(monkeypatch, stream, final_reasoning):
     # Existing common harness uses an offline synthetic deployment.
     import tests.gateway.test_builtin_adapters as hooks
     scope = "synthetic-route-credential-scope"
@@ -46,7 +47,9 @@ def test_three_request_gateway_native_task_verifier(monkeypatch, stream):
                 }]}
                 finish = "tool_calls"
             else:
-                content = {"reasoning_content": "SYNTHETIC_FINAL", "content": "Both steps are done."}
+                content = {"content": "Both steps are done."}
+                if final_reasoning:
+                    content["reasoning_content"] = "SYNTHETIC_FINAL"
                 finish = "stop"
             if stream:
                 return sse({"id": f"remote-{attempt}", "choices": [{
@@ -67,6 +70,7 @@ def test_three_request_gateway_native_task_verifier(monkeypatch, stream):
         assert result.extensions[KEY]["scope"] == scope
         if attempt == 2:
             assert result.status == "completed"
+            assert bool(result.extensions[KEY]["turns"]) == final_reasoning
             assert executed == ["A", "B"]  # independent fixture, not a model self-report
             break
         assert result.status == "requires_action"
