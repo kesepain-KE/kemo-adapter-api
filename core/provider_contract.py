@@ -54,6 +54,8 @@ class RequestContext:
     live_config_revision: str = "empty"
     gateway_key_id: str | None = None
     assets: AssetAccess | None = None
+    # Gateway-local, selected route and credential scope; not serialized to providers.
+    native_replay_scope: str | None = None
 
 
 class ProviderEventKind(StrEnum):

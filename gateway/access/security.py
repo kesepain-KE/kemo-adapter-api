@@ -77,6 +77,11 @@ class SecretVault:
         pepper = hmac.digest(self._material(), b"kemo-downstream-pepper-v1", "sha256")
         return hmac.new(pepper, token.encode(), hashlib.sha256).hexdigest()
 
+    def native_replay_scope(self, identity: bytes) -> str:
+        """Issue a restart-stable scope token without exposing master material."""
+        scope_key = hmac.digest(self._material(), b"kemo-deepseek-native-replay-scope-v1", "sha256")
+        return "ds1_" + hmac.digest(scope_key, identity, "sha256").hex()
+
 
 def preview(value: str) -> str:
     return f"{value[:10]}…{value[-5:]}" if len(value) > 15 else "***"

@@ -167,14 +167,15 @@ def test_anthropic_probe_publishes_only_confirmed_structured_output(
 
 
 @pytest.mark.parametrize("named_supported", [False, True])
-@pytest.mark.parametrize("values,expected_status", [
-    (["first", "second"], "supported"),
-    (["first"], "unknown"),
-    ([], "unknown"),
-    (None, "unsupported"),
+@pytest.mark.parametrize("values,finish_reason,expected_status", [
+    (["first", "second"], "tool_calls", "supported"),
+    (["first"], "tool_calls", "unknown"),
+    ([], "stop", "unknown"),
+    (["first", "second"], "stop", "unknown"),  # Contradictory terminal cannot prove parallel support.
+    (None, None, "unsupported"),
 ])
 def test_parallel_tools_require_two_confirmed_calls_and_reach_public_capabilities(
-    tmp_path, monkeypatch, values, expected_status, named_supported,
+    tmp_path, monkeypatch, values, finish_reason, expected_status, named_supported,
 ):
     choices = []
 
@@ -190,11 +191,14 @@ def test_parallel_tools_require_two_confirmed_calls_and_reach_public_capabilitie
                 if values is None:
                     return httpx.Response(400, json={"error": "Parallel tools unsupported"})
                 raw = chat_response()
-                raw["choices"][0]["message"] = {"role": "assistant", "tool_calls": [
-                    {"id": "call_" + value, "type": "function", "function": {
-                        "name": "kemo_capability_probe", "arguments": json.dumps({"value": value}),
-                    }} for value in values
-                ]}
+                choice = raw["choices"][0]
+                choice["finish_reason"] = finish_reason
+                if values:
+                    choice["message"] = {"role": "assistant", "tool_calls": [
+                        {"id": "call_" + value, "type": "function", "function": {
+                            "name": "kemo_capability_probe", "arguments": json.dumps({"value": value}),
+                        }} for value in values
+                    ]}
                 return httpx.Response(200, json=raw)
         return capable_upstream(request)
 

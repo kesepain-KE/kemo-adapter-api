@@ -45,6 +45,7 @@ class AttemptTrace:
     first_token_ms: float | None = None
     secrets: tuple[str, ...] = ()
     capture_details: bool = True
+    private_replay: bool = False
     @contextmanager
     def capture(self):
         token = current_trace.set(self)

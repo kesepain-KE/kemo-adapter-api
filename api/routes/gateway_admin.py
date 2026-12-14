@@ -569,8 +569,15 @@ async def log_detail(request_id: str, attempt_no: int, request: Request):
     if body is None and metering.log_detail_mode == "full":
         record = await request.app.state.executions.get_by_response_id("gateway", request_id)
     response = (record.batch or record.response) if record else None
+    safe_response = response.model_dump(mode="json", by_alias=True) if response else None
+    if safe_response:
+        for item in safe_response.get("responses", [safe_response]):
+            # Replay records are available to their authenticated protocol owner.
+            # The privileged diagnostic fallback is a separate, content-free view.
+            item.get("extensions", {}).pop("kemo_context_fidelity", None)
+            item["output"] = [output for output in item.get("output", []) if output.get("type") != "reasoning"]
     return JSONResponse({
-        "detail": body, "gateway_response": response.model_dump(mode="json", by_alias=True) if response else None,
+        "detail": body, "gateway_response": safe_response,
     }, headers={"Cache-Control": "no-store"})
 
 

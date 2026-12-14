@@ -194,10 +194,12 @@ class Transport:
                     except Exception:
                         # A broken error body must not replace the HTTP status.
                         complete = False
-                    error.error.details = {
-                        **(error.error.details or {}),
-                        "upstream_body": content[:4096].decode("utf-8", errors="replace"),
-                    }
+                    active_trace = current_trace.get()
+                    if active_trace is None or not active_trace.private_replay:
+                        error.error.details = {
+                            **(error.error.details or {}),
+                            "upstream_body": content[:4096].decode("utf-8", errors="replace"),
+                        }
                     if exchange is not None:
                         exchange["response"] = content.decode("utf-8", errors="replace")
                         exchange["complete"] = complete
