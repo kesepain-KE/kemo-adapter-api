@@ -177,7 +177,10 @@ class OpenAIChat(DiscoverableAdapter):
                 status, incomplete = "incomplete", {"reason": "upstream_stopped"}
                 output = [item for item in output if item["type"] != "tool_call"]
             else:
-                extensions = deepseek_replay.result_extension(replay_scope, output, calls)
+                extensions = deepseek_replay.result_extension(
+                    replay_scope, output, calls,
+                    reasoning_empty="reasoning_content" in content and content["reasoning_content"] == "",
+                )
         return ProviderResult(status=status, output=output, usage=usage, provider_response_id=provider_id,
                               incomplete_details=incomplete, extensions=extensions)
 
@@ -249,7 +252,7 @@ class OpenAIChat(DiscoverableAdapter):
     async def stream(self, request, context, model, upstream, headers):
         replay = deepseek_replay.active_envelope(request, context, upstream)
         msg_id, reasoning_id = identifier("msg"), identifier("rs")
-        text, reasoning, refusal, calls = "", "", "", {}
+        text, reasoning, refusal, calls = "", None, "", {}
         usage, finished, provider_id = None, None, None
         async with aclosing(self._events(request, context, model, upstream, headers)) as events:
             async for raw in events:
@@ -277,9 +280,12 @@ class OpenAIChat(DiscoverableAdapter):
                         yield Event(Kind.TEXT_DELTA, item_id=msg_id, content_index=0, delta=delta["content"],
                                     provider_response_id=provider_id,
                                     item={"phase": "commentary"} if calls or delta.get("tool_calls") else None)
-                    if delta.get("reasoning_content"):
-                        reasoning += delta["reasoning_content"]
-                        yield Event(Kind.REASONING_CONTENT_DELTA, item_id=reasoning_id, delta=delta["reasoning_content"])
+                    if "reasoning_content" in delta and isinstance(delta["reasoning_content"], str):
+                        # Null/absence carries no reasoning; a supplied empty string is authoritative.
+                        fragment = delta["reasoning_content"]
+                        reasoning = (reasoning or "") + fragment
+                        if fragment:
+                            yield Event(Kind.REASONING_CONTENT_DELTA, item_id=reasoning_id, delta=fragment)
                     if delta.get("refusal"):
                         refusal += delta["refusal"]
                         yield Event(Kind.REFUSAL_DELTA, item_id=msg_id, delta=delta["refusal"])
@@ -321,7 +327,8 @@ class OpenAIChat(DiscoverableAdapter):
         if usage is not None:
             yield Event(Kind.USAGE, usage=usage)
         result = self.result({"message": {
-            "content": text, "reasoning_content": reasoning, "refusal": refusal,
+            "content": text, "refusal": refusal,
+            **({"reasoning_content": reasoning} if reasoning is not None else {}),
             "tool_calls": [calls[index] for index in sorted(calls)],
         }, "finish_reason": finished}, usage or Usage(), provider_id, msg_id=msg_id,
             reasoning_id=reasoning_id, replay_scope=context.native_replay_scope if replay is not None else None)

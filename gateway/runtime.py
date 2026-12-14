@@ -9,7 +9,6 @@ import logging
 import math
 from pathlib import Path
 import random
-import secrets
 import time
 from types import MappingProxyType
 from typing import Any
@@ -130,7 +129,6 @@ class Router:
         self._cooldown = {}
         self._rpm = {}
         self._credential_health = {}
-        self._native_scope_key = secrets.token_bytes(32)
         self._stream_detail_writes: set[asyncio.Task[None]] = set()
 
     def credentials(self, upstream):
@@ -301,7 +299,7 @@ class Router:
                 self._cooldown[deployment.id] = time.monotonic() + generation.options.cooldown_seconds
 
     def native_plan(self, route, context, request):
-        """Select one native scope, fail closed on migration, rotation or restart."""
+        """Select one native scope, fail closed on catalog or credential changes."""
         envelope = deepseek_replay.request_envelope(request)
         if envelope is None:
             return self.plan(route, context), False
@@ -318,7 +316,10 @@ class Router:
                 deployment.id, deployment.upstream_model, upstream.id, upstream.base_url,
                 credential.id if credential else None, credential.encrypted if credential else None,
             ], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            token = "ds1_" + hmac.digest(self._native_scope_key, identity, "sha256").hex()
+            try:
+                token = self.registry.vault.native_replay_scope(identity)
+            except (ValueError, OSError):
+                raise deepseek_replay.replay_error("NATIVE_REPLAY_SCOPE_UNAVAILABLE") from None
             if "scope" not in envelope or hmac.compare_digest(envelope["scope"], token):
                 scoped.append((deployment, upstream, credential, token))
         if not scoped:

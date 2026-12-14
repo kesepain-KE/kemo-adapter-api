@@ -89,18 +89,37 @@ def messages(request, context, envelope, **projection_options):
             active_context, **projection_options,
         )[0]
 
-    turns = {}
+    remaining = {}
+    anchors = {}
+    claimed = set()
     used_native_ids = set()
-    for turn in envelope["turns"]:
-        if (not isinstance(turn, dict) or set(turn) - {"reasoning_item_id", "message_item_id", "tool_ids"}
-                or not isinstance(turn.get("reasoning_item_id"), str)
-                or "message_item_id" in turn and not isinstance(turn["message_item_id"], str)
+    for ordinal, turn in enumerate(envelope["turns"]):
+        if (not isinstance(turn, dict)
+                or set(turn) - {"reasoning_item_id", "reasoning_empty", "message_item_id", "tool_ids"}
+                or "message_item_id" in turn
+                and (not isinstance(turn["message_item_id"], str) or not turn["message_item_id"])
                 or not isinstance(turn.get("tool_ids"), dict)):
             raise replay_error("NATIVE_REPLAY_INVALID_ENVELOPE")
-        reasoning_id = turn["reasoning_item_id"]
-        if reasoning_id in turns:
+        message_id = turn.get("message_item_id")
+        tool_ids = turn["tool_ids"]
+        empty = "reasoning_empty" in turn
+        if empty:
+            if turn["reasoning_empty"] is not True or "reasoning_item_id" in turn or not (message_id or tool_ids):
+                raise replay_error("NATIVE_REPLAY_INVALID_ENVELOPE")
+        elif not isinstance(turn.get("reasoning_item_id"), str) or not turn["reasoning_item_id"]:
+            raise replay_error("NATIVE_REPLAY_INVALID_ENVELOPE")
+        if any(not isinstance(call_id, str) or not call_id for call_id in tool_ids):
+            raise replay_error("NATIVE_REPLAY_INVALID_ENVELOPE")
+        tool_refs = [("tool_call", call_id) for call_id in tool_ids]
+        message_refs = [("message", message_id)] if message_id else []
+        reasoning_refs = [] if empty else [("reasoning", turn["reasoning_item_id"])]
+        references = [*tool_refs, *message_refs, *reasoning_refs]
+        if claimed.intersection(references):
             raise replay_error("NATIVE_REPLAY_DUPLICATE_ID")
-        turns[reasoning_id] = turn
+        claimed.update(references)
+        for ref in reasoning_refs or message_refs or tool_refs:
+            anchors[ref] = ordinal
+        remaining[ordinal] = turn
 
     items = request.input
     index = 0
@@ -110,13 +129,18 @@ def messages(request, context, envelope, **projection_options):
             result.append(ordinary(item))
             index += 1
             continue
-        if item.type != "reasoning" or item.id not in turns or item.provider_state is not None:
+        item_ref = item.call_id if item.type == "tool_call" else item.id
+        turn = remaining.pop(anchors.get((item.type, item_ref)), None)
+        if turn is None:
             raise replay_error("NATIVE_REPLAY_UNMAPPED_HISTORY")
-        turn = turns.pop(item.id)
-        if not item.content:
-            raise replay_error("NATIVE_REPLAY_REASONING_MISSING")
-        assistant = {"role": "assistant", "content": None, "reasoning_content": item.content}
-        index += 1
+        if turn.get("reasoning_empty") is True:
+            reasoning = ""
+        else:
+            if item.type != "reasoning" or item.provider_state is not None or not item.content:
+                raise replay_error("NATIVE_REPLAY_REASONING_MISSING")
+            reasoning = item.content
+            index += 1
+        assistant = {"role": "assistant", "content": None, "reasoning_content": reasoning}
         if "message_item_id" in turn:
             if (index >= len(items) or items[index].type != "message"
                     or items[index].role != "assistant" or items[index].id != turn["message_item_id"]):
@@ -165,29 +189,33 @@ def messages(request, context, envelope, **projection_options):
             if tool_result is None or tool_result.name != call.name:
                 raise replay_error("NATIVE_REPLAY_BATCH_MISMATCH")
             result.append({"role": "tool", "tool_call_id": native_id, "content": text_blocks(tool_result)})
-    if turns:
+    if remaining:
         raise replay_error("NATIVE_REPLAY_BATCH_MISMATCH")
     return result
 
 
-def result_extension(scope, output, native_calls):
+def result_extension(scope, output, native_calls, *, reasoning_empty=False):
     reasoning = next((item for item in output if item["type"] == "reasoning"), None)
     message = next((item for item in output if item["type"] == "message"), None)
     tools = [item for item in output if item["type"] == "tool_call"]
-    if reasoning is None and message is not None and not tools and not native_calls:
+    if reasoning is None and not reasoning_empty and message is not None and not tools and not native_calls:
         # A valid final message need not be reusable. Emit a scoped handshake
         # without a turn reference. If a caller actually wants to continue from
         # this assistant message, messages() will reject unmapped history.
         return {KEY: {"version": VERSION, "scope": scope, "turns": []}}
-    if not reasoning or not reasoning.get("content"):
+    if not reasoning_empty and (not reasoning or not reasoning.get("content")):
         raise replay_error("NATIVE_REPLAY_REASONING_MISSING")
     if (message and message.get("refusal") or len(tools) != len(native_calls)
             or any(tool.get("parse_error") for tool in tools)
             or any(len(call["id"]) > MAX_NATIVE_ID_LENGTH for call in native_calls)):
         raise replay_error("NATIVE_REPLAY_INVALID_RESPONSE")
-    turn = {"reasoning_item_id": reasoning["id"], "tool_ids": {
+    turn = {"tool_ids": {
         item["call_id"]: native["id"] for item, native in zip(tools, native_calls, strict=True)
     }}
+    if reasoning_empty:
+        turn["reasoning_empty"] = True
+    else:
+        turn["reasoning_item_id"] = reasoning["id"]
     if message:
         turn["message_item_id"] = message["id"]
     return {KEY: {"version": VERSION, "scope": scope, "turns": [turn]}}

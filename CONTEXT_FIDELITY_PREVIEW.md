@@ -11,12 +11,15 @@ The client starts with a version-1 extension and empty turns; later requests
 must echo the route scope and map typed reasoning/messages/calls to the original
 native IDs. The scope binds catalog revision, selected deployment/model,
 credential and caller. It is deliberately invalidated by an incompatible
-catalog change or a Router restart. Failover does not silently move a native
+catalog change. The same persisted vault, catalog and caller retain the scope
+across a Gateway restart. Failover does not silently move a native
 history to another authentication scope. Do not reuse a scope across sessions
 or clients.
 
 Complete thinking/text/tool groups are encoded in a single native assistant
-message. Only matched tool results are forwarded, with exact native call IDs
+message. An upstream explicitly returning an empty string is encoded with
+that same empty string; absence or null is never manufactured as an empty
+response field for tool continuation. Only matched tool results are forwarded, with exact native call IDs
 and verified raw arguments. Stream and non-stream routes share terminal
 classification. Unknown/missing finish reasons and empty tool terminals are
 not processed as successful completion. The system has no task-completion judge.
