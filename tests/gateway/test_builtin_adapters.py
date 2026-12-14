@@ -894,3 +894,75 @@ def test_openai_chat_reasoning_only_is_incomplete_not_completed(stream):
     assert result.incomplete_details == {"reason": "empty_output"}
     assert [item["type"] for item in result.output] == ["reasoning"]
     assert result.output[0]["content"] == "think"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_cf_native_chat_replays_reasoning_and_native_call_id(stream):
+    key = "kemo_context_fidelity"
+    scoped = replace(CONTEXT, subject_id="isolated", native_replay_scope="test-scope")
+    upstream = replace(UPSTREAM, profile=freeze({"thinking_mode": True, "native_replay": True}))
+    opts = {"reasoning": {"enabled": True, "effort": "high"}, "tools": [TOOL]}
+    native = [{"id": "call_Original-Gw", "type": "function",
+               "function": {"name": "lookup", "arguments": '{ "city": "A" }'}}]
+    user = chat_request().input[0].model_dump(mode="json")
+    requests = []
+    r1 = chat_request(**opts, extensions={key: {"version": 1, "turns": []}})
+
+    def handler(http_request):
+        body = json.loads(http_request.content)
+        requests.append(body)
+        if len(requests) == 1:
+            choice = {"reasoning_content": "SYNTHETIC_R1", "content": "checking", "tool_calls": native}
+            reason = "tool_calls"
+        else:
+            native_assistant = next(m for m in body["messages"] if m["role"] == "assistant")
+            assert native_assistant["reasoning_content"] == "SYNTHETIC_R1"
+            assert native_assistant["tool_calls"] == native
+            tool = next(m for m in body["messages"] if m["role"] == "tool")
+            assert tool["tool_call_id"] == "call_Original-Gw"
+            choice = {"reasoning_content": "SYNTHETIC_R2", "content": "done"}
+            reason = "stop"
+        if stream:
+            choice = dict(choice)
+            if "tool_calls" in choice:
+                choice["tool_calls"] = [dict(item, index=i) for i, item in enumerate(choice["tool_calls"])]
+            return sse({"id": "chat-native", "choices": [{"index": 0, "delta": choice, "finish_reason": reason}]})
+        return httpx.Response(200, json=chat_response(
+            choices=[{"index": 0, "message": choice, "finish_reason": reason}]))
+
+    async def run():
+        transport = Transport(http_transport=httpx.MockTransport(handler))
+        adapter = OpenAIChat(transport)
+        async def request(value):
+            args = (value, scoped, "remote-model", upstream, {})
+            return ([event async for event in adapter.stream(*args)][-1].result
+                    if stream else await adapter.execute(*args))
+        try:
+            first = await request(r1)
+            envelope = first.extensions[key]
+            assert envelope["turns"][0]["tool_ids"] == {
+                tool_call_id("call_Original-Gw"): "call_Original-Gw",
+            }
+            call = next(item for item in first.output if item["type"] == "tool_call")
+            result = {"type": "tool_result", "id": "result_A", "call_id": call["call_id"],
+                      "name": call["name"], "content": [{"type": "text", "text": "A done"}]}
+            second = await request(chat_request(**opts, input=[user, *first.output, result],
+                                                extensions={key: envelope}))
+            assert second.status == "completed"
+            assert second.extensions[key]["turns"][0]["tool_ids"] == {}
+        finally:
+            await transport.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("finish,with_call", [
+    ("future_unknown", False), (None, False), ("tool_calls", False),
+    ("stop", True), ("length", True), ("content_filter", True),
+])
+def test_cf_chat_bad_terminals_never_complete_or_dispatch_tool(finish, with_call):
+    raw = {"content": "candidate"}
+    if with_call:
+        raw["tool_calls"] = [{"id": "call_a", "function": {"name": "lookup", "arguments": "{}"}}]
+    result = OpenAIChat.result({"message": raw, "finish_reason": finish}, None, None)
+    assert result.status == "incomplete"
+    assert not any(item["type"] == "tool_call" for item in result.output)

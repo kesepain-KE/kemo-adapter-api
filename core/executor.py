@@ -354,7 +354,8 @@ class GatewayExecutor:
                 incomplete_details=safe_details,
                 provider_response_id=response.provider_response_id,
                 metadata=response.metadata,
-                extensions=response.extensions,
+                extensions={key: value for key, value in response.extensions.items()
+                            if key != "kemo_context_fidelity"},
                 choice_index=choice_index,
                 choice_count=choice_count,
             )
@@ -388,7 +389,8 @@ class GatewayExecutor:
             incomplete_details={"reason": wire_reason, "details": diagnostic},
             provider_response_id=response.provider_response_id,
             metadata=response.metadata,
-            extensions=response.extensions,
+            extensions={key: value for key, value in response.extensions.items()
+                        if key != "kemo_context_fidelity"},
             choice_index=response.choice_index,
             choice_count=response.choice_count,
         )

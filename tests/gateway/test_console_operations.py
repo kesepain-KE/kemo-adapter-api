@@ -698,3 +698,74 @@ def test_estimates_preserve_provider_evidence_and_unknown_media():
     media, _ = estimate_usage(Usage(), {"input": [{"type": "image"}]}, {"output": [{"text": "hello"}]},
                               model="unknown", setting="auto", task="llm")
     assert media.input_tokens is None and media.total_tokens is None and media.output_tokens == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_cf_router_scope_and_private_replay_not_visible_in_attempt_details(tmp_path, monkeypatch, stream):
+    marker = "SYNTHETIC_PRIVATE_REPLAY_NOT_FOR_ADMIN"
+    extension = "kemo_context_fidelity"
+    bodies = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        bodies.append(body)
+        msg = {"content": "first answer", "reasoning_content": marker}
+        if body["stream"]:
+            frame = {"id": "native-replay", "choices": [
+                {"index": 0, "delta": msg, "finish_reason": "stop"},
+            ]}
+            return httpx.Response(200, text="data: " + json.dumps(frame) + "\n\n",
+                                  headers={"content-type": "text/event-stream"})
+        raw = chat_response()
+        raw["choices"] = [{"index": 0, "message": msg, "finish_reason": "stop"}]
+        return httpx.Response(200, json=raw)
+
+    with instance(tmp_path, monkeypatch, handler) as (client, _):
+        add_upstream(client)
+        profile = {"native_replay": True, "thinking_mode": True}
+        assert mutate(client, "/upstreams/local", {"profile": profile}, method="PATCH").status_code == 200
+        register(client, capabilities={
+            "streaming": True,
+            "reasoning": {"supported": True, "efforts": ["high"], "returns": ["none", "content", "auto"]},
+            "extensions": {extension: {"version": 1}},
+        })
+        caller = create_key(client)
+        other_caller = create_key(client)
+        user = {"type": "message", "id": "msg_user", "role": "user",
+                "content": [{"type": "text", "text": "begin"}]}
+
+        def send(key, identity, envelope, *, use_stream=stream, history=()):
+            return client.post("/model/responses", headers={
+                "Authorization": "Bearer " + key["token"], "X-Kemo-Protocol-Version": "2.0",
+                "Idempotency-Key": identity,
+            }, json={
+                "protocol_version": "2.0", "request_id": identity, "model": "stable",
+                "stream": use_stream, "reasoning": {"enabled": True, "effort": "high"},
+                "input": [user, *history], "extensions": {extension: envelope},
+            })
+
+        first = send(caller, "req_replay_private", {"version": 1, "turns": []})
+        assert first.status_code == 200, first.text
+        if stream:
+            response = next(value["response"] for line in first.text.splitlines() if line.startswith("data: ")
+                            and (value := json.loads(line[6:])).get("type") == "response.completed")
+        else:
+            response = first.json()
+        assert response["status"] == "completed", response
+        assert response["extensions"][extension]["scope"].startswith("ds1_")
+        assert marker in first.text  # Authorized protocol owner can retain the reasoning.
+        attempt = client.get("/admin/api/logs").json()["items"][0]
+        detail = client.get(f"/admin/api/logs/{attempt['request_id']}/1")
+        assert detail.status_code == 200
+        assert detail.json()["detail"] is None  # Never retained in console even in full-detail mode.
+        assert marker not in detail.text
+        envelope = response["extensions"][extension]
+        replay = send(caller, "req_replay_same_caller", envelope, use_stream=False, history=response["output"])
+        assert replay.json()["status"] == "completed", replay.text
+        assert next(msg for msg in bodies[-1]["messages"] if msg["role"] == "assistant") == {
+            "role": "assistant", "content": "first answer", "reasoning_content": marker,
+        }
+        second = send(other_caller, "req_replay_wrong_caller", envelope, use_stream=False,
+                      history=response["output"])
+        assert "NATIVE_REPLAY_SCOPE_MISMATCH" in second.text, second.text
+        assert len(bodies) == 2  # No fallback or native request sent across the scope boundary.
