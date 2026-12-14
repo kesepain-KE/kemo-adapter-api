@@ -13,7 +13,7 @@ from gateway.adapters.builtin.openai_chat import OpenAIChat
 from gateway.adapters.builtin.common import tool_call_id
 from gateway.runtime import freeze
 from gateway.transport import Transport
-from tests.gateway.test_builtin_adapters import CONTEXT, TOOL, UPSTREAM, chat_request, chat_response, sse
+from tests.support.chat_adapters import CONTEXT, TOOL, UPSTREAM, chat_request, chat_response, sse
 
 
 KEY = deepseek_replay.KEY

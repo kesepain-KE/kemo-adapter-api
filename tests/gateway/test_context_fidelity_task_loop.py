@@ -7,18 +7,17 @@ import pytest
 
 from gateway.adapters.builtin.openai_chat import OpenAIChat
 from gateway.runtime import freeze
-from tests.gateway.test_builtin_adapters import CONTEXT, TOOL, UPSTREAM, chat_request, invoke, sse
+from tests.support.chat_adapters import CONTEXT, TOOL, UPSTREAM, chat_request, invoke, sse
 
 KEY = "kemo_context_fidelity"
 
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("final_reasoning", [False, True])
-def test_three_request_gateway_native_task_verifier(monkeypatch, stream, final_reasoning):
+def test_three_request_gateway_native_task_verifier(stream, final_reasoning):
     # Existing common harness uses an offline synthetic deployment.
-    import tests.gateway.test_builtin_adapters as hooks
     scope = "synthetic-route-credential-scope"
-    monkeypatch.setattr(hooks, "CONTEXT", replace(CONTEXT, native_replay_scope=scope))
+    context = replace(CONTEXT, native_replay_scope=scope)
     upstream = replace(UPSTREAM, profile=freeze({"thinking_mode": True, "native_replay": True}))
     history = [{"type": "message", "id": "msg_ask", "role": "user",
                 "content": [{"type": "text", "text": "Complete A and B independently"}]}]
@@ -65,7 +64,7 @@ def test_three_request_gateway_native_task_verifier(monkeypatch, stream, final_r
         response = invoke(OpenAIChat, handler, chat_request(
             input=history, tools=[TOOL], reasoning={"enabled": True, "effort": "high"},
             stream=stream, extensions={KEY: envelope},
-        ), upstream=upstream, stream=stream)
+        ), upstream=upstream, stream=stream, context=context)
         result = response[-1].result if stream else response
         assert result.extensions[KEY]["scope"] == scope
         if attempt == 2:
