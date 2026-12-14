@@ -89,9 +89,11 @@ class Metering:
         self._active.pop((response_id, no), None)
 
     def start(self, context, no, deployment, upstream, *, request=None, method=None, credential=None, task="llm"):
+        private_replay = "kemo_context_fidelity" in getattr(request, "extensions", {})
         trace = AttemptTrace(
             document(request), tenant_id=context.tenant_id, operation=method,
-            capture_details=self.log_detail_mode != "off",
+            capture_details=self.log_detail_mode != "off" and not private_replay,
+            private_replay=private_replay,
         )
         with self.store.transaction() as db:
             self.store.prune_details(db)
@@ -130,7 +132,7 @@ class Metering:
                 "partial" if usage.measurement.exact_fields else "unknown"
             )
             body = None
-            if not defer_detail and (
+            if trace.capture_details and not defer_detail and (
                 self.log_detail_mode == "full" or (self.log_detail_mode == "errors" and (error or cancelled))
             ):
                 body = self._encode_detail(trace)
