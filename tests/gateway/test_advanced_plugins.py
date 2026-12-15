@@ -392,7 +392,7 @@ def test_real_http_catalog_preview_install_and_digest_validation(tmp_path, monke
     rows = [{"id": "local_text", "name": "Local text", "version": "1.0.0", "category": "provider_extension",
              "url": base + "/plugin.zip", "sha256": hashlib.sha256(content).hexdigest()}]
     rows.extend({**rows[0], "id": identity, "compatibility": compatibility} for identity, compatibility in (
-        ("future_text", ">=2.3.0,<3.0.0"), ("legacy_text", "<2.0.0"),
+        ("future_text", ">=2.3.1,<3.0.0"), ("legacy_text", "<2.0.0"),
     ))
     resources["/index.json"] = json.dumps({"schema_version": 1, "plugins": rows}).encode()
     try:
