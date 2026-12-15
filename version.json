@@ -1,6 +1,6 @@
 {
-  "version": "2.2.0",
+  "version": "2.3.0",
   "protocol_version": "2.0",
   "build": null,
-  "notes": "Kemo Gateway 2.2.0: faster dashboard diagnostics, cached request trends, and unified provider management."
+  "notes": "Kemo Gateway 2.3.0: strict tool-call continuation and terminal handling, route-scoped reasoning replay, and robust per-event SSE parsing."
 }
