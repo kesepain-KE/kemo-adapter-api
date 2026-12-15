@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import json
 
-from core.provider_contract import ProviderEvent as Event, ProviderEventKind as Kind, ProviderResult
-from gateway.adapters.builtin.common import DiscoverableAdapter, identifier, message, selected_tools, source_url, system_text, text_blocks, tool_item, tool_call_id, unsupported
+from core.provider_contract import ProviderEvent as Event, ProviderEventKind as Kind
+from gateway.adapters.builtin.common import (
+    DiscoverableAdapter, identifier, message, selected_tools, source_url, system_text, text_blocks,
+    text_result, tool_delta, tool_item, unsupported,
+)
 from gateway.adapters.contract import AdapterManifest
 from gateway.auth import ANTHROPIC_KEY, NO_AUTH
 from gateway.metering import normalize_usage
@@ -12,7 +15,7 @@ from gateway.transport import upstream_error
 
 class Anthropic(DiscoverableAdapter):
     manifest = AdapterManifest(
-        id="anthropic-messages", name="Anthropic Messages", version="1.1.0", operations=("llm",), streaming=True,
+        id="anthropic-messages", name="Anthropic Messages", version="1.1.1", operations=("llm",), streaming=True,
         auth_schemes=(ANTHROPIC_KEY, NO_AUTH),
         endpoints={"llm": "/v1/messages", "discovery": "/v1/models"},
         fixed_headers={"anthropic-version": "2023-06-01"},
@@ -79,7 +82,7 @@ class Anthropic(DiscoverableAdapter):
 
     @staticmethod
     def result(raw, ids=None):
-        output, ids = [], ids or {}
+        output, ids, seen = [], ids or {}, set()
         phase = "commentary" if any(
             block["type"] == "tool_use" for block in raw.get("content", [])
         ) else "final_answer"
@@ -88,8 +91,8 @@ class Anthropic(DiscoverableAdapter):
                 output.append(message(block["text"], item_id=ids.get(index), phase=phase))
             elif block["type"] == "tool_use":
                 arguments = block.get("input", {})
-                output.append(tool_item(block["name"], arguments if isinstance(arguments, str) else json.dumps(arguments),
-                                        block["id"], item_id=ids.get(index)))
+                output.append(tool_item(block.get("name"), arguments if isinstance(arguments, str) else json.dumps(arguments),
+                                        block.get("id"), item_id=ids.get(index), seen=seen))
             elif block["type"] == "thinking" and block.get("thinking"):
                 output.append({"type": "reasoning", "id": ids.get(index) or identifier("rs"), "content": block["thinking"]})
         if raw.get("stop_reason") == "refusal":
@@ -103,14 +106,15 @@ class Anthropic(DiscoverableAdapter):
             raw_usage["input_tokens"] += raw_usage.get("cache_creation_input_tokens", 0)
         usage = normalize_usage(raw_usage, input_field="input_tokens", output_field="output_tokens",
                                 cache_field="cached", input_includes_cache=False)
-        status = "requires_action" if any(i["type"] == "tool_call" for i in output) else "completed"
+        reason = raw.get("stop_reason")
         incomplete = None
-        if raw.get("stop_reason") in {"max_tokens", "refusal", "pause_turn"}:
-            status = "incomplete"
-            incomplete = {"reason": "output_truncated" if raw["stop_reason"] == "max_tokens" else "upstream_stopped"}
-        if not output and status == "completed":
-            status, incomplete = "incomplete", {"reason": "empty_output"}
-        return ProviderResult(status, output, usage, raw.get("id"), incomplete_details=incomplete)
+        if reason == "max_tokens":
+            incomplete = "output_truncated"
+        elif reason == "tool_use" and not seen:
+            incomplete = "missing_tool_call"
+        elif reason in {"refusal", "pause_turn"} or (seen and reason != "tool_use"):
+            incomplete = "upstream_stopped"
+        return text_result(output, usage, raw.get("id"), incomplete_reason=incomplete)
 
     async def execute(self, request, context, model, upstream, headers):
         raw = await self.transport.json(upstream, "/v1/messages", headers, body=self.encode(request, context, model))
@@ -127,9 +131,6 @@ class Anthropic(DiscoverableAdapter):
             elif kind == "content_block_start":
                 blocks[index] = dict(event["content_block"])
                 ids[index] = identifier({"thinking": "rs", "tool_use": "call"}.get(blocks[index]["type"], "msg"))
-                if blocks[index]["type"] == "tool_use":
-                    initial = blocks[index].get("input")
-                    blocks[index]["input"] = json.dumps(initial) if initial else ""
             elif kind == "content_block_delta":
                 delta, block = event["delta"], blocks[index]
                 dtype = delta["type"]
@@ -141,9 +142,18 @@ class Anthropic(DiscoverableAdapter):
                     block["thinking"] = block.get("thinking", "") + delta["thinking"]
                     yield Event(Kind.REASONING_CONTENT_DELTA, item_id=ids[index], delta=delta["thinking"])
                 elif dtype == "input_json_delta":
-                    block["input"] += delta["partial_json"]
-                    yield Event(Kind.TOOL_ARGUMENTS_DELTA, item_id=ids[index],
-                                call_id=tool_call_id(block["id"]), name=block["name"], delta=delta["partial_json"])
+                    fragment = delta["partial_json"]
+                    if fragment == "":
+                        continue
+                    change = tool_delta(ids[index], block.get("name"), block.get("id"), fragment)
+                    # The initial {} is the whole input for tools with no arguments.
+                    initial = block.get("input", {})
+                    if initial == {}:
+                        initial = ""
+                    if not isinstance(initial, str):
+                        raise upstream_error(code="UPSTREAM_INVALID_RESPONSE", retryable=False)
+                    block["input"] = initial + fragment
+                    yield change
             elif kind == "message_delta":
                 raw.update(event["delta"])
                 raw.setdefault("usage", {}).update(event.get("usage", {}))
@@ -162,7 +172,7 @@ class Anthropic(DiscoverableAdapter):
         raw["content"] = [blocks[i] for i in sorted(blocks)]
         result = self.result(raw, ids)
         for item in result.output:
-            if item["type"] == "tool_call":
+            if result.status == "requires_action" and item["type"] == "tool_call":
                 yield Event(Kind.TOOL_COMPLETED, item_id=item["id"], item=item, call_id=item["call_id"], name=item["name"])
         yield Event(Kind.USAGE, usage=result.usage)
         yield Event(Kind.INCOMPLETE if result.status == "incomplete" else Kind.COMPLETED, result=result)

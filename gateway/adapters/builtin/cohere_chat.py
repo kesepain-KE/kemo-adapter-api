@@ -3,9 +3,10 @@ from __future__ import annotations
 from contextlib import aclosing
 from urllib.parse import urlencode
 
-from core.provider_contract import ProviderEvent as Event, ProviderEventKind as Kind, ProviderResult
+from core.provider_contract import ProviderEvent as Event, ProviderEventKind as Kind
 from gateway.adapters.builtin.common import (
-    DiscoverableAdapter, identifier, message, openai_messages, selected_tools, tool_item, tool_call_id,
+    DiscoverableAdapter, append_function_fragment, identifier, is_function_call, message, openai_messages,
+    selected_tools, text_result, tool_item,
 )
 from gateway.adapters.contract import AdapterManifest
 from gateway.auth import BEARER, NO_AUTH
@@ -15,7 +16,7 @@ from gateway.transport import upstream_error
 
 class CohereChat(DiscoverableAdapter):
     manifest = AdapterManifest(
-        id="cohere-chat", name="Cohere Chat v2", operations=("llm",),
+        id="cohere-chat", name="Cohere Chat v2", version="1.0.1", operations=("llm",),
         streaming=True, auth_schemes=(BEARER, NO_AUTH),
         endpoints={"llm": "/v2/chat", "discovery": "/v1/models"},
         body_fields=("model", "messages", "stream", "max_tokens", "temperature", "p", "k",
@@ -81,8 +82,12 @@ class CohereChat(DiscoverableAdapter):
         if thinking:
             output.append({"type": "reasoning", "id": reasoning_id or identifier("rs"), "content": thinking})
         if calls is None:
-            calls = [tool_item(call["function"]["name"], call["function"].get("arguments"), call["id"])
-                     for call in content.get("tool_calls") or []]
+            calls, seen = [], set()
+            for call in content.get("tool_calls") or []:
+                if not is_function_call(call) or not isinstance(call.get("function"), dict):
+                    raise upstream_error(code="UPSTREAM_INVALID_RESPONSE", retryable=False)
+                function = call["function"]
+                calls.append(tool_item(function.get("name"), function.get("arguments"), call.get("id"), seen=seen))
         if text:
             output.append(message(
                 text, item_id=msg_id,
@@ -90,19 +95,16 @@ class CohereChat(DiscoverableAdapter):
             ))
         output.extend(calls)
         reason = raw.get("finish_reason")
-        status = "requires_action" if calls or reason == "TOOL_CALL" else "completed"
         incomplete = None
-        if reason in {"MAX_TOKENS", "ERROR", "ERROR_TOXIC", "ERROR_LIMIT", "USER_CANCEL", "TIMEOUT"}:
-            status = "incomplete"
-            incomplete = {"reason": (
-                "output_truncated" if reason == "MAX_TOKENS" else
-                "content_filtered" if reason in {"ERROR", "ERROR_TOXIC"} else "upstream_stopped"
-            )}
-        if not output and status == "completed":
-            status, incomplete = "incomplete", {"reason": "empty_output"}
-        return ProviderResult(
-            status, output, cls.usage(raw), raw.get("id"), incomplete_details=incomplete,
-        )
+        if reason == "MAX_TOKENS":
+            incomplete = "output_truncated"
+        elif reason in {"ERROR", "ERROR_TOXIC"}:
+            incomplete = "content_filtered"
+        elif reason == "TOOL_CALL" and not calls:
+            incomplete = "missing_tool_call"
+        elif reason not in {"COMPLETE", "STOP_SEQUENCE", "TOOL_CALL"}:
+            incomplete = "upstream_stopped"
+        return text_result(output, cls.usage(raw), raw.get("id"), incomplete_reason=incomplete)
 
     async def execute(self, request, context, model, upstream, headers):
         raw = await self.transport.json(upstream, "/v2/chat", headers, body=self.encode(request, context, model))
@@ -113,7 +115,7 @@ class CohereChat(DiscoverableAdapter):
     async def stream(self, request, context, model, upstream, headers):
         msg_id, reasoning_id = identifier("msg"), identifier("rs")
         provider_id, text, thinking = None, "", ""
-        calls, items = {}, {}
+        calls, items, seen = {}, {}, set()
         async with aclosing(self.transport.events(
             upstream, "/v2/chat", headers, self.encode(request, context, model, True),
         )) as events:
@@ -131,31 +133,22 @@ class CohereChat(DiscoverableAdapter):
                     if content.get("thinking"):
                         thinking += content["thinking"]
                         yield Event(Kind.REASONING_CONTENT_DELTA, item_id=reasoning_id, delta=content["thinking"])
-                elif kind == "tool-call-start":
-                    call = delta["message"]["tool_calls"]
-                    calls[event["index"]] = {
-                        "id": call["id"], "name": call["function"]["name"],
-                        "arguments": call["function"].get("arguments") or "",
-                        "item_id": identifier("call"),
-                    }
-                    target = calls[event["index"]]
-                    if target["arguments"]:
-                        yield Event(Kind.TOOL_ARGUMENTS_DELTA, item_id=target["item_id"],
-                                    call_id=tool_call_id(target["id"]), name=target["name"], delta=target["arguments"])
-                elif kind == "tool-call-delta":
-                    call = calls[event["index"]]
-                    arguments = delta["message"]["tool_calls"]["function"].get("arguments") or ""
-                    call["arguments"] += arguments
-                    if arguments:
-                        yield Event(Kind.TOOL_ARGUMENTS_DELTA, item_id=call["item_id"],
-                                    call_id=tool_call_id(call["id"]), name=call["name"], delta=arguments)
+                elif kind in {"tool-call-start", "tool-call-delta"}:
+                    index = event.get("index")
+                    if (type(index) is not int or index in items
+                            or (index in calls) != (kind == "tool-call-delta")):
+                        raise upstream_error(code="UPSTREAM_INVALID_RESPONSE", retryable=False)
+                    fragment = append_function_fragment(calls, index, delta["message"]["tool_calls"])
+                    if fragment is not None:
+                        yield fragment
                 elif kind == "tool-call-end":
-                    index = event["index"]
+                    index = event.get("index")
+                    if type(index) is not int or index not in calls or index in items:
+                        raise upstream_error(code="UPSTREAM_INVALID_RESPONSE", retryable=False)
                     call = calls[index]
-                    items[index] = tool_item(call["name"], call["arguments"], call["id"], item_id=call["item_id"])
-                    item = items[index]
-                    yield Event(Kind.TOOL_COMPLETED, item_id=item["id"], item=item,
-                                call_id=item["call_id"], name=item["name"])
+                    function = call["function"]
+                    items[index] = tool_item(function["name"], function["arguments"], call["id"],
+                                             item_id=call["_item_id"], seen=seen)
                 elif kind == "message-end":
                     if not delta.get("finish_reason") or len(items) != len(calls):
                         raise upstream_error(code="UPSTREAM_TRUNCATED_STREAM")
@@ -165,6 +158,10 @@ class CohereChat(DiscoverableAdapter):
                         ]}, "finish_reason": delta["finish_reason"], "usage": delta.get("usage"),
                         "meta": delta.get("meta") or event.get("meta"),
                     }, msg_id=msg_id, reasoning_id=reasoning_id, calls=[items[i] for i in sorted(items)])
+                    if result.status == "requires_action":
+                        for item in items.values():
+                            yield Event(Kind.TOOL_COMPLETED, item_id=item["id"], item=item,
+                                        call_id=item["call_id"], name=item["name"])
                     yield Event(Kind.USAGE, usage=result.usage)
                     yield Event(Kind.INCOMPLETE if result.status == "incomplete" else Kind.COMPLETED, result=result)
                     return

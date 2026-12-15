@@ -339,6 +339,11 @@ class Router:
         """Select eligible native paths before capping attempts and reserving admission."""
         envelope = deepseek_replay.request_envelope(request)
         if envelope is None:
+            replay = getattr(request, "extensions", {}).get("tool_reasoning_replay")
+            if replay is not None:
+                declared = json.loads(route.generation.declarations[route.model])["extensions"]
+                if replay != declared.get("tool_reasoning_replay"):
+                    raise unsupported("工具续接路由已变化，请刷新模型能力并使用事实摘要继续")
             return self.plan(route, context), False
         generation = route.generation
         capabilities = ModelCapabilities.model_validate_json(generation.declarations[route.model])
@@ -701,10 +706,18 @@ class RuntimeRegistry:
                     json.dumps(worker_document),
                     upstream.name, upstream.tokenizer, upstream.proxy,
                 )
+            route_revision = revision(catalog)
             declarations = {}
             models = {m.id: m for m in catalog.models}
             for model in catalog.models:
                 caps = model.declaration()
+                caps.extensions.pop("tool_reasoning_replay", None)
+                active = [upstreams[d.upstream_id] for d in catalog.deployments if d.public_model == model.id
+                          and d.enabled and upstreams[d.upstream_id].enabled]
+                if (len(active) == 1 and active[0].adapter_id == "openai-chat"
+                        and active[0].profile.get("thinking_mode") and caps.reasoning.supported
+                        and "content" in caps.reasoning.returns):
+                    caps.extensions["tool_reasoning_replay"] = "reasoning_content:" + route_revision
                 declarations[model.id] = caps.model_dump_json()
                 for d in catalog.deployments:
                     if d.public_model != model.id:
@@ -718,7 +731,7 @@ class RuntimeRegistry:
                     self.validate_declaration(adapter, caps, upstreams[d.upstream_id])
             from gateway.store import dump
             generation = Generation(
-                revision(catalog), dump(catalog.model_dump(mode="json")),
+                route_revision, dump(catalog.model_dump(mode="json")),
                 MappingProxyType(adapters), MappingProxyType(upstreams), catalog.deployments,
                 MappingProxyType(declarations), MappingProxyType(models), catalog.settings, transport, MappingProxyType(templates),
             )

@@ -105,6 +105,23 @@ async def safe_addresses(base_url: str, allow_private: bool) -> tuple[str, ...]:
     return addresses
 
 
+_MAX_EVENT_BYTES = 1024 * 1024
+
+
+def _decode_event(frame):
+    try:
+        lines = frame.decode("utf-8-sig").split("\n")
+        data = "\n".join(line[5:].lstrip(" ") for line in lines if line.startswith("data:"))
+        if not data or data == "[DONE]":
+            return None
+        value = json.loads(data)
+    except ValueError:
+        raise upstream_error(code="UPSTREAM_INVALID_EVENT") from None
+    if not isinstance(value, dict):
+        raise upstream_error(code="UPSTREAM_INVALID_EVENT")
+    return value
+
+
 class Transport:
     def __init__(self, *, http_transport: httpx.AsyncBaseTransport | None = None,
                  json_max_bytes: int = 32 * 1024 * 1024):
@@ -243,7 +260,8 @@ class Transport:
 
     async def events(self, upstream, path, headers, body):
         async with self.response(upstream, path, headers, body=body) as response:
-            buffer = b""
+            buffer = bytearray()
+            trailing_cr = False
             trace = current_trace.get()
             if trace is not None and not trace.capture_details:
                 trace = None
@@ -255,26 +273,25 @@ class Transport:
             async for chunk in response.aiter_bytes():
                 if trace is not None:
                     chunks.append(chunk)
-                buffer += chunk
-                if len(buffer) > 1024 * 1024:
+                # HTTP chunks can split a CRLF or contain many complete SSE events.
+                if trailing_cr:
+                    chunk = chunk.removeprefix(b"\n")
+                trailing_cr = chunk.endswith(b"\r")
+                scan = max(0, len(buffer) - 1)
+                buffer.extend(chunk.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
+                start = 0
+                while (end := buffer.find(b"\n\n", scan)) >= 0:
+                    if end - start > _MAX_EVENT_BYTES:
+                        raise upstream_error(code="UPSTREAM_EVENT_TOO_LARGE")
+                    value = _decode_event(buffer[start:end])
+                    start = scan = end + 2
+                    if value is not None:
+                        yield value
+                if start:
+                    del buffer[:start]
+                if len(buffer) - buffer.endswith(b"\n") > _MAX_EVENT_BYTES:
                     raise upstream_error(code="UPSTREAM_EVENT_TOO_LARGE")
-                while b"\n\n" in buffer or b"\r\n\r\n" in buffer:
-                    separator = b"\r\n\r\n" if b"\r\n\r\n" in buffer and (
-                        b"\n\n" not in buffer or buffer.index(b"\r\n\r\n") < buffer.index(b"\n\n")
-                    ) else b"\n\n"
-                    frame, buffer = buffer.split(separator, 1)
-                    lines = frame.decode("utf-8").splitlines()
-                    data = "\n".join(line[5:].lstrip(" ") for line in lines if line.startswith("data:"))
-                    if not data or data == "[DONE]":
-                        continue
-                    try:
-                        value = json.loads(data)
-                    except ValueError:
-                        raise upstream_error(code="UPSTREAM_INVALID_EVENT") from None
-                    if not isinstance(value, dict):
-                        raise upstream_error(code="UPSTREAM_INVALID_EVENT")
-                    yield value
-            if buffer.strip() and not buffer.lstrip().startswith(b":"):
+            if any(line.strip() and not line.startswith(b":") for line in buffer.split(b"\n")):
                 raise upstream_error(code="UPSTREAM_TRUNCATED_EVENT")
             if trace is not None:
                 exchange["complete"] = True

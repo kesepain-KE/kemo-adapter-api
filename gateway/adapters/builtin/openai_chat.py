@@ -11,7 +11,8 @@ from core.provider_contract import (
 )
 from gateway.adapters.builtin import deepseek_replay
 from gateway.adapters.builtin.common import (
-    DiscoverableAdapter, identifier, message, openai_messages, selected_tools, tool_choice, tool_item, tool_call_id,
+    DiscoverableAdapter, append_function_fragment, has_answer, identifier, is_function_call, message, openai_messages,
+    selected_tools, tool_choice, tool_item,
 )
 from gateway.adapters.contract import AdapterManifest
 from gateway.metering import normalize_usage
@@ -19,17 +20,23 @@ from gateway.transport import upstream_error
 
 
 logger = logging.getLogger(__name__)
-_TOKEN_FIELD_ERROR_HINTS = (
-    "max_tokens", "max_completion_tokens", "unknown_parameter",
-    "unrecognized", "unsupported_parameter", "invalid_request_error",
-)
+_TOKEN_FIELD_ERROR_HINTS = ("unknown", "unrecognized", "unsupported", "not supported", "not permitted", "not allowed")
+
+
+def _read_reasoning(content, *, native):
+    for field in ("reasoning_content", "reasoning", "content", "refusal"):
+        if content.get(field) is not None and not isinstance(content[field], str):
+            raise upstream_error(code="UPSTREAM_INVALID_RESPONSE")
+    # An explicit empty string is authoritative. Native replay needs the original field.
+    value = content.get("reasoning_content")
+    return value if native or value is not None else content.get("reasoning")
 
 
 class OpenAIChat(DiscoverableAdapter):
     default_reasoning_effort_map = {effort: effort for effort in ("minimal", "low", "medium", "high", "xhigh", "max")}
     endpoint = "/chat/completions"
     manifest = AdapterManifest(
-        id="openai-chat", name="OpenAI Chat Completions", operations=("llm",), version="1.1.0",
+        id="openai-chat", name="OpenAI Chat Completions", operations=("llm",), version="1.1.1",
         streaming=True, usage_semantics="prompt includes cache; completion includes reasoning",
         endpoints={"llm": "/chat/completions", "discovery": "/models"},
         media={"input": ("text", "image", "audio", "video", "file")},
@@ -75,7 +82,10 @@ class OpenAIChat(DiscoverableAdapter):
             "chat_video_input": "video" in self.manifest.media.input,
         }
         messages = (deepseek_replay.messages(request, context, envelope, **options)
-                    if envelope is not None else openai_messages(request, context, **options))
+                    if envelope is not None else openai_messages(
+                        request, context, **options, replay_reasoning=bool(
+                            upstream.profile.get("thinking_mode") and request.reasoning and request.reasoning.enabled
+                        )))
         body = {"model": model, "messages": messages, "stream": stream}
         for name in ("temperature", "top_p", "stop", "seed", "presence_penalty", "frequency_penalty", "logit_bias"):
             value = getattr(request.generation, name)
@@ -125,9 +135,9 @@ class OpenAIChat(DiscoverableAdapter):
         calls = content.get("tool_calls")
         calls = [] if calls is None else calls
         valid_calls = isinstance(calls, list) and all(
-            isinstance(call, dict) and isinstance(call.get("id"), str) and bool(call["id"].strip())
+            is_function_call(call) and isinstance(call.get("id"), str) and bool(call["id"].strip())
             and isinstance(call.get("function"), dict) and isinstance(call["function"].get("name"), str)
-            and bool(call["function"]["name"].strip()) and call.get("type", "function") == "function"
+            and bool(call["function"]["name"].strip())
             for call in calls
         )
         if valid_calls and calls:
@@ -151,12 +161,10 @@ class OpenAIChat(DiscoverableAdapter):
 
         phase = "commentary" if status == "requires_action" else "final_answer"
         output = []
-        for field in ("reasoning_content", "content", "refusal"):
-            if content.get(field) is not None and not isinstance(content[field], str):
-                raise upstream_error(code="UPSTREAM_INVALID_RESPONSE")
-        if content.get("reasoning_content"):
+        reasoning = _read_reasoning(content, native=replay_scope is not None)
+        if reasoning:
             output.append({"type": "reasoning", "id": reasoning_id or identifier("rs"),
-                           "content": content["reasoning_content"]})
+                           "content": reasoning})
         if content.get("content"):
             output.append(message(content["content"], item_id=msg_id, phase=phase))
         if content.get("refusal"):
@@ -168,7 +176,7 @@ class OpenAIChat(DiscoverableAdapter):
         if status == "requires_action":
             output.extend(tool_item(t["function"]["name"], t["function"].get("arguments"), t["id"],
                                     item_id=t.get("_item_id")) for t in calls)
-        if status == "completed" and not any(item["type"] == "message" for item in output):
+        if status == "completed" and not has_answer(output):
             status, incomplete = "incomplete", {"reason": "empty_output"}
         extensions = {}
         if replay_scope and status in {"completed", "requires_action"}:
@@ -213,11 +221,14 @@ class OpenAIChat(DiscoverableAdapter):
     def _token_field_retry(exc, request, upstream):
         if exc.error.provider_status != 400 or not request.generation.max_output_tokens:
             return None
-        body = (exc.error.details or {}).get("upstream_body", "").lower()
-        if not any(hint in body for hint in _TOKEN_FIELD_ERROR_HINTS):
-            return None
+        body = (exc.error.details or {}).get("upstream_body", "").strip().lower()
         current = upstream.profile.get("max_tokens_field", "max_tokens")
         alternative = "max_completion_tokens" if current == "max_tokens" else "max_tokens"
+        # Older relays may send only the error code. Descriptive errors must identify the field.
+        if body != "unknown_parameter" and not (
+            current in body and (alternative in body or any(hint in body for hint in _TOKEN_FIELD_ERROR_HINTS))
+        ):
+            return None
         logger.warning(
             "max_tokens 字段被上游拒绝，回退重试: upstream=%s, from=%s, to=%s",
             upstream.id, current, alternative,
@@ -270,51 +281,29 @@ class OpenAIChat(DiscoverableAdapter):
                         if delta or (reason is not None and reason != finished):
                             raise upstream_error(code="UPSTREAM_TERMINAL_MISMATCH")
                         continue
-                    if not isinstance(delta, dict) or any(
-                        delta.get(field) is not None and not isinstance(delta[field], str)
-                        for field in ("reasoning_content", "content", "refusal")
-                    ):
+                    if not isinstance(delta, dict):
                         raise upstream_error(code="UPSTREAM_INVALID_RESPONSE")
+                    fragment = _read_reasoning(delta, native=replay is not None)
                     if delta.get("content"):
                         text += delta["content"]
                         yield Event(Kind.TEXT_DELTA, item_id=msg_id, content_index=0, delta=delta["content"],
                                     provider_response_id=provider_id,
                                     item={"phase": "commentary"} if calls or delta.get("tool_calls") else None)
-                    if "reasoning_content" in delta and isinstance(delta["reasoning_content"], str):
-                        # Null/absence carries no reasoning; a supplied empty string is authoritative.
-                        fragment = delta["reasoning_content"]
+                    if fragment is not None:
                         reasoning = (reasoning or "") + fragment
                         if fragment:
                             yield Event(Kind.REASONING_CONTENT_DELTA, item_id=reasoning_id, delta=fragment)
                     if delta.get("refusal"):
                         refusal += delta["refusal"]
                         yield Event(Kind.REFUSAL_DELTA, item_id=msg_id, delta=delta["refusal"])
-                    for call in delta.get("tool_calls") or []:
-                        if (not isinstance(call, dict) or type(call.get("index")) is not int
-                                or call["index"] < 0 or call.get("type", "function") != "function"):
-                            raise upstream_error(code="UPSTREAM_INVALID_RESPONSE")
-                        target = calls.setdefault(call["index"], {
-                            "id": "", "function": {"name": "", "arguments": ""},
-                            "_item_id": identifier("call"), "_emitted": 0,
-                        })
-                        function = call.get("function") or {}
-                        if (not isinstance(function, dict) or any(
-                            value is not None and not isinstance(value, str)
-                            for value in (call.get("id"), function.get("name"), function.get("arguments"))
-                        )):
-                            raise upstream_error(code="UPSTREAM_INVALID_RESPONSE")
-                        target["id"] += call.get("id") or ""
-                        target["function"]["name"] += function.get("name") or ""
-                        target["function"]["arguments"] += function.get("arguments") or ""
-                        arguments = target["function"]["arguments"]
-                        # A native ID/name can still be extended in a later fragment.
-                        # Emit authoritative tool completion only after the terminal frame.
-                        if (replay is None and target["id"] and target["function"]["name"]
-                                and len(arguments) > target["_emitted"]):
-                            yield Event(Kind.TOOL_ARGUMENTS_DELTA, item_id=target["_item_id"],
-                                        call_id=tool_call_id(target["id"]), name=target["function"]["name"],
-                                        delta=arguments[target["_emitted"]:])
-                            target["_emitted"] = len(arguments)
+                    fragments = delta.get("tool_calls")
+                    if fragments is not None and not isinstance(fragments, list):
+                        raise upstream_error(code="UPSTREAM_INVALID_RESPONSE")
+                    for call in fragments or []:
+                        index = call.get("index") if isinstance(call, dict) else None
+                        event = append_function_fragment(calls, index, call, emit=replay is None)
+                        if event is not None:
+                            yield event
                     if reason is not None:
                         finished = reason
         if finished is None:

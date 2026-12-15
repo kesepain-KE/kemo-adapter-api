@@ -1,7 +1,10 @@
 from __future__ import annotations
 
-from core.provider_contract import ProviderEvent as Event, ProviderEventKind as Kind, ProviderResult
-from gateway.adapters.builtin.common import DiscoverableAdapter, identifier, message, openai_messages, selected_tools, tool_choice, tool_item, tool_call_id
+from core.provider_contract import ProviderEvent as Event, ProviderEventKind as Kind
+from gateway.adapters.builtin.common import (
+    DiscoverableAdapter, identifier, message, openai_messages, selected_tools, text_result,
+    tool_choice, tool_delta, tool_item,
+)
 from gateway.adapters.contract import AdapterManifest
 from gateway.metering import normalize_usage
 from gateway.transport import upstream_error
@@ -14,7 +17,7 @@ class OpenAIResponses(DiscoverableAdapter):
         id="openai-responses", name="OpenAI Responses", operations=("llm",), streaming=True,
         usage_semantics="input includes cache; output includes reasoning",
         endpoints={"llm": "/responses", "discovery": "/models"},
-        version="1.2.0", media={"input": ("text", "image", "file")}, structured_output=True,
+        version="1.2.1", media={"input": ("text", "image", "file")}, structured_output=True,
         reasoning_returns=("none", "summary", "auto"),
         reasoning_levels=tuple(default_reasoning_effort_map),
         body_fields=("model", "input", "stream", "store", "max_output_tokens", "temperature", "top_p",
@@ -69,7 +72,13 @@ class OpenAIResponses(DiscoverableAdapter):
     @staticmethod
     def result(raw, ids=None):
         ids = ids or {}
-        output = []
+        output, seen = [], set()
+        incomplete = None
+        if raw.get("status") == "incomplete":
+            reason = (raw.get("incomplete_details") or {}).get("reason")
+            incomplete = {"max_output_tokens": "output_truncated", "content_filter": "content_filtered"}.get(
+                reason, "upstream_stopped",
+            )
         default_phase = "commentary" if any(
             item["type"] == "function_call" for item in raw.get("output", [])
         ) else "final_answer"
@@ -87,22 +96,20 @@ class OpenAIResponses(DiscoverableAdapter):
                     output.append({"type": "message", "id": item_id or identifier("msg"), "role": "assistant",
                                    "phase": phase, "refusal": refusal})
             elif item["type"] == "function_call":
-                output.append(tool_item(item["name"], item.get("arguments"), item["call_id"], item_id=item_id))
+                if incomplete is not None:
+                    continue
+                if item.get("status", "completed") != "completed":
+                    incomplete = "upstream_stopped"
+                    continue
+                output.append(tool_item(item.get("name"), item.get("arguments"), item.get("call_id"),
+                                        item_id=item_id, seen=seen))
             elif item["type"] == "reasoning":
                 summary = "\n".join(s["text"] for s in item.get("summary", []) if s.get("text"))
                 if summary:
                     output.append({"type": "reasoning", "id": item_id or identifier("rs"), "summary": summary})
         usage = normalize_usage(raw.get("usage"), input_field="input_tokens", output_field="output_tokens",
                                 cache_field="input_tokens_details.cached_tokens", reasoning_field="output_tokens_details.reasoning_tokens")
-        status = "requires_action" if any(i["type"] == "tool_call" for i in output) else "completed"
-        incomplete = None
-        if raw.get("status") == "incomplete":
-            status = "incomplete"
-            reason = (raw.get("incomplete_details") or {}).get("reason")
-            incomplete = {"reason": "output_truncated" if reason == "max_output_tokens" else "content_filtered" if reason == "content_filter" else "upstream_stopped"}
-        if not output and status == "completed":
-            status, incomplete = "incomplete", {"reason": "empty_output"}
-        return ProviderResult(status, output, usage, raw.get("id"), incomplete_details=incomplete)
+        return text_result(output, usage, raw.get("id"), incomplete_reason=incomplete)
 
     async def execute(self, request, context, model, upstream, headers):
         raw = await self.transport.json(upstream, "/responses", headers, body=self.encode(request, context, model, upstream))
@@ -112,8 +119,11 @@ class OpenAIResponses(DiscoverableAdapter):
 
     async def stream(self, request, context, model, upstream, headers):
         ids, items, result = {}, {}, None
+        deferred, emitted = set(), {}
         async for event in self.transport.events(upstream, "/responses", headers, self.encode(request, context, model, upstream, True)):
             kind = event.get("type")
+            if result is not None:
+                raise upstream_error(code="UPSTREAM_TERMINAL_MISMATCH", retryable=False)
             raw_id = event.get("item_id")
             if kind in {"response.output_item.added", "response.output_item.done"}:
                 item = event["item"]
@@ -122,18 +132,27 @@ class OpenAIResponses(DiscoverableAdapter):
                 ids.setdefault(raw_id, identifier({
                     "function_call": "call", "reasoning": "rs",
                 }.get(item["type"], "msg")))
-                if kind == "response.output_item.added" and item["type"] == "function_call" and item.get("arguments"):
-                    yield Event(Kind.TOOL_ARGUMENTS_DELTA, item_id=ids[raw_id],
-                                call_id=tool_call_id(item["call_id"]), name=item["name"], delta=item["arguments"])
+                if kind == "response.output_item.added" and item["type"] == "function_call":
+                    if item.get("call_id") in (None, "") or item.get("name") in (None, ""):
+                        # The terminal snapshot can supply the identity and complete arguments.
+                        deferred.add(ids[raw_id])
+                    elif item.get("arguments"):
+                        fragment = tool_delta(ids[raw_id], item["name"], item["call_id"], item["arguments"])
+                        emitted[fragment.item_id] = (fragment.call_id, fragment.name)
+                        yield fragment
             elif kind == "response.output_text.delta":
                 item_id = ids.setdefault(raw_id, identifier("msg"))
                 phase = items.get(raw_id, {}).get("phase")
                 yield Event(Kind.TEXT_DELTA, item_id=item_id, content_index=0, delta=event["delta"],
                             item={"phase": phase} if phase else None)
             elif kind == "response.function_call_arguments.delta":
-                item = items[raw_id]
-                yield Event(Kind.TOOL_ARGUMENTS_DELTA, item_id=ids[raw_id],
-                            call_id=tool_call_id(item["call_id"]), name=item["name"], delta=event["delta"])
+                item = items.get(raw_id)
+                if not item or item.get("type") != "function_call":
+                    raise upstream_error(code="UPSTREAM_INVALID_RESPONSE", retryable=False)
+                if ids[raw_id] not in deferred:
+                    fragment = tool_delta(ids[raw_id], item.get("name"), item.get("call_id"), event["delta"])
+                    emitted[fragment.item_id] = (fragment.call_id, fragment.name)
+                    yield fragment
             elif kind == "response.refusal.delta":
                 item_id = ids.setdefault(raw_id, identifier("msg"))
                 phase = items.get(raw_id, {}).get("phase")
@@ -145,13 +164,27 @@ class OpenAIResponses(DiscoverableAdapter):
                 item_id = ids.setdefault(raw_id, identifier("rs"))
                 yield Event(Kind.REASONING_SUMMARY_DELTA, item_id=item_id, delta=event["delta"])
             elif kind in {"response.completed", "response.incomplete"}:
-                result = self.result(event["response"], ids)
+                status = kind.removeprefix("response.")
+                raw = event.get("response")
+                if not isinstance(raw, dict) or raw.get("status", status) != status:
+                    raise upstream_error(code="UPSTREAM_TERMINAL_MISMATCH", retryable=False)
+                result = self.result({**raw, "status": status}, ids)
             elif kind in {"error", "response.failed"}:
                 raise upstream_error(code="UPSTREAM_STREAM_ERROR")
         if result is None:
             raise upstream_error(code="UPSTREAM_TRUNCATED_STREAM")
-        for item in result.output:
-            if item["type"] == "tool_call":
+        calls = {item["id"]: item for item in result.output if item["type"] == "tool_call"}
+        if result.status != "incomplete" and (deferred | emitted.keys()) - calls.keys():
+            raise upstream_error(code="UPSTREAM_INVALID_RESPONSE", retryable=False)
+        for item in calls.values():
+            identity = emitted.get(item["id"])
+            if identity is not None and identity != (item["call_id"], item["name"]):
+                raise upstream_error(code="UPSTREAM_INVALID_RESPONSE", retryable=False)
+            if item["id"] in deferred and item["arguments_raw"]:
+                yield Event(Kind.TOOL_ARGUMENTS_DELTA, item_id=item["id"], call_id=item["call_id"],
+                            name=item["name"], delta=item["arguments_raw"])
+        if result.status == "requires_action":
+            for item in calls.values():
                 yield Event(Kind.TOOL_COMPLETED, item_id=item["id"], call_id=item["call_id"], name=item["name"], item=item)
         yield Event(Kind.USAGE, usage=result.usage)
         yield Event(Kind.INCOMPLETE if result.status == "incomplete" else Kind.COMPLETED, result=result)

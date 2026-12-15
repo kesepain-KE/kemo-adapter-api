@@ -6,24 +6,83 @@ import json
 from uuid import uuid4
 
 from core.models import ErrorObject
-from core.provider_contract import ProviderException
+from core.provider_contract import ProviderEvent, ProviderEventKind, ProviderException, ProviderResult
 from core.tool_arguments import parse_tool_arguments
 from gateway.adapters.contract import AdapterManifest
+from gateway.transport import upstream_error
 
 
 def identifier(prefix):
     return f"{prefix}_{uuid4().hex}"
 
 
+def is_function_call(call):
+    return isinstance(call, dict) and call.get("type", "function") in ("", "function")
+
+
 def tool_call_id(upstream_id):
+    if not isinstance(upstream_id, str) or not upstream_id.strip():
+        raise upstream_error(code="UPSTREAM_INVALID_RESPONSE", retryable=False)
     return "callid_" + hashlib.sha256(upstream_id.encode()).hexdigest()[:24]
 
 
-def tool_item(name, arguments, upstream_id, *, item_id=None):
+def _tool_identity(name, upstream_id):
+    if not isinstance(name, str) or not name.strip():
+        raise upstream_error(code="UPSTREAM_INVALID_RESPONSE", retryable=False)
+    return tool_call_id(upstream_id)
+
+
+def tool_delta(item_id, name, upstream_id, delta):
+    if not isinstance(delta, str):
+        raise upstream_error(code="UPSTREAM_INVALID_RESPONSE", retryable=False)
+    return ProviderEvent(ProviderEventKind.TOOL_ARGUMENTS_DELTA, item_id=item_id,
+                         call_id=_tool_identity(name, upstream_id), name=name, delta=delta)
+
+
+def append_function_fragment(calls, index, call, *, emit=True):
+    if not is_function_call(call) or type(index) is not int or index < 0:
+        raise upstream_error(code="UPSTREAM_INVALID_RESPONSE", retryable=False)
+    if index not in calls:
+        calls[index] = {
+            "id": "", "function": {"name": "", "arguments": ""},
+            "_item_id": identifier("call"), "_emitted": 0,
+        }
+    target = calls[index]
+    function = call.get("function")
+    if function is None:
+        function = {}
+    if (not isinstance(function, dict) or any(
+        value is not None and not isinstance(value, str)
+        for value in (call.get("id"), function.get("name"), function.get("arguments"))
+    )):
+        raise upstream_error(code="UPSTREAM_INVALID_RESPONSE", retryable=False)
+    call_id, name = call.get("id") or "", function.get("name") or ""
+    # The first published argument binds this item to one ID and name.
+    for obj, key, part in ((target, "id", call_id), (target["function"], "name", name)):
+        if not part or part == obj[key]:
+            continue
+        if target["_emitted"]:
+            raise upstream_error(code="UPSTREAM_INVALID_RESPONSE", retryable=False)
+        obj[key] += part
+    target["function"]["arguments"] += function.get("arguments") or ""
+    arguments = target["function"]["arguments"]
+    if (emit and target["id"].strip() and target["function"]["name"].strip()
+            and len(arguments) > target["_emitted"]):
+        delta = arguments[target["_emitted"]:]
+        target["_emitted"] = len(arguments)
+        return tool_delta(target["_item_id"], target["function"]["name"], target["id"], delta)
+
+
+def tool_item(name, arguments, upstream_id, *, item_id=None, seen=None):
+    call_id = _tool_identity(name, upstream_id)
+    if seen is not None:
+        if call_id in seen:
+            raise upstream_error(code="UPSTREAM_INVALID_RESPONSE", retryable=False)
+        seen.add(call_id)
     parsed = parse_tool_arguments(arguments)
     return {
         "type": "tool_call", "id": item_id or identifier("call"),
-        "call_id": tool_call_id(upstream_id),
+        "call_id": call_id,
         "name": name, "arguments": parsed.arguments,
         "arguments_raw": parsed.arguments_raw, "parse_error": parsed.parse_error,
     }
@@ -34,6 +93,28 @@ def message(text, *, item_id=None, phase="final_answer"):
         "type": "message", "id": item_id or identifier("msg"), "role": "assistant",
         "phase": phase, "content": [{"type": "text", "text": text}],
     }
+
+
+def has_answer(output):
+    return any(
+        item["type"] == "message" and (
+            (item.get("refusal") or "").strip()
+            or any(block["text"].strip() for block in item.get("content", []))
+        ) for item in output
+    )
+
+
+def text_result(output, usage, provider_id, *, incomplete_reason=None):
+    if incomplete_reason is not None:
+        # A partial tool call is not a request to execute, even if its JSON parses.
+        output = [item for item in output if item["type"] != "tool_call"]
+    elif any(item["type"] == "tool_call" for item in output):
+        return ProviderResult("requires_action", output, usage, provider_id)
+    elif has_answer(output):
+        return ProviderResult("completed", output, usage, provider_id)
+    else:
+        incomplete_reason = "empty_output"
+    return ProviderResult("incomplete", output, usage, provider_id, incomplete_details={"reason": incomplete_reason})
 
 
 def unsupported(message):
@@ -68,7 +149,7 @@ def source_url(block, context):
 
 
 def openai_messages(request, context, *, responses=False, media_inputs=False, chat_video_input=False,
-                    assistant_text_part="output_text"):
+                    assistant_text_part="output_text", replay_reasoning=False):
     result = []
     system = system_text(request, context)
     if system:
@@ -76,8 +157,11 @@ def openai_messages(request, context, *, responses=False, media_inputs=False, ch
     result_call_ids = (
         {item.call_id for item in request.input if item.type == "tool_result"} if not responses else set()
     )
+    pending_reasoning = ""
     for item in request.input:
         if item.type == "message":
+            if item.role != "assistant" or result and result[-1].get("role") == "assistant":
+                pending_reasoning = ""
             content = []
             for block in item.content:
                 if block.type == "text":
@@ -122,17 +206,27 @@ def openai_messages(request, context, *, responses=False, media_inputs=False, ch
                     "text": "[Kemo tool status: no result in this snapshot; not a new user instruction]\n" + status,
                 }]})
             else:
-                result.append({"role": "assistant", "content": None, "tool_calls": [{
+                turn = {"role": "assistant", "content": None}
+                if replay_reasoning:
+                    if result and result[-1].get("role") == "assistant" and not result[-1].get("tool_calls"):
+                        turn = result.pop()
+                    turn["reasoning_content"] = pending_reasoning
+                turn["tool_calls"] = [{
                     "id": item.call_id, "type": "function",
                     "function": {"name": item.name, "arguments": json.dumps(item.arguments)},
-                }]})
+                }]
+                result.append(turn)
+            pending_reasoning = ""
         elif item.type == "tool_result":
+            pending_reasoning = ""
             result.append({"type": "function_call_output", "call_id": item.call_id, "output": text_blocks(item)}
                           if responses else {"role": "tool", "tool_call_id": item.call_id, "content": text_blocks(item)})
         elif item.type == "reasoning":
             # Persisted opaque state needs a protocol-specific implementation.
             if item.provider_state:
                 raise unsupported("当前适配器未声明持久化推理状态")
+            if replay_reasoning:
+                pending_reasoning += item.content or ""
     if responses:
         return result
 

@@ -3,8 +3,11 @@ from __future__ import annotations
 import json
 from urllib.parse import quote
 
-from core.provider_contract import ProviderEvent as Event, ProviderEventKind as Kind, ProviderResult
-from gateway.adapters.builtin.common import DiscoverableAdapter, identifier, message, selected_tools, source_url, system_text, text_blocks, tool_item, unsupported
+from core.provider_contract import ProviderEvent as Event, ProviderEventKind as Kind
+from gateway.adapters.builtin.common import (
+    DiscoverableAdapter, identifier, message, selected_tools, source_url, system_text, text_blocks,
+    text_result, tool_item, unsupported,
+)
 from gateway.adapters.contract import AdapterManifest
 from gateway.auth import GEMINI_QUERY, GEMINI_KEY, NO_AUTH
 from gateway.metering import normalize_usage
@@ -13,7 +16,7 @@ from gateway.transport import upstream_error
 
 class Gemini(DiscoverableAdapter):
     manifest = AdapterManifest(
-        id="gemini", name="Google Gemini", operations=("llm",), streaming=True,
+        id="gemini", name="Google Gemini", operations=("llm",), streaming=True, version="1.0.1",
         auth_schemes=(GEMINI_QUERY, GEMINI_KEY, NO_AUTH),
         endpoints={"llm": "/models", "discovery": "/models"},
         media={"input": ("text", "image", "audio", "video", "file")},
@@ -97,15 +100,19 @@ class Gemini(DiscoverableAdapter):
     @staticmethod
     def result(raw, msg_id=None):
         candidate = (raw.get("candidates") or [{}])[0]
-        output, text = [], ""
-        for index, part in enumerate(candidate.get("content", {}).get("parts", [])):
+        output, text, seen = [], "", set()
+        for part in candidate.get("content", {}).get("parts", []):
             if part.get("thought"):
                 continue
             if "text" in part:
                 text += part["text"]
             if "functionCall" in part:
                 call = part["functionCall"]
-                output.append(tool_item(call["name"], json.dumps(call.get("args", {})), f'{index}:{call["name"]}'))
+                # Name-based calls have no upstream ID. Part positions repeat across turns.
+                item_id = identifier("call")
+                call_id = call.get("id")
+                output.append(tool_item(call.get("name"), json.dumps(call.get("args", {})),
+                                        item_id if call_id in (None, "") else call_id, item_id=item_id, seen=seen))
         if text:
             output.insert(0, message(
                 text, item_id=msg_id, phase="commentary" if output else "final_answer",
@@ -113,14 +120,11 @@ class Gemini(DiscoverableAdapter):
         usage = normalize_usage(raw.get("usageMetadata"), input_field="promptTokenCount",
                                 output_field="candidatesTokenCount", cache_field="cachedContentTokenCount",
                                 reasoning_field="thoughtsTokenCount", output_includes_reasoning=False)
-        status = "requires_action" if any(i["type"] == "tool_call" for i in output) else "completed"
         reason = candidate.get("finishReason")
         incomplete = None
         if reason not in {None, "STOP"}:
-            status, incomplete = "incomplete", {"reason": "output_truncated" if reason == "MAX_TOKENS" else "content_filtered"}
-        if not output and status == "completed":
-            status, incomplete = "incomplete", {"reason": "empty_output"}
-        return ProviderResult(status, output, usage, raw.get("responseId"), incomplete_details=incomplete)
+            incomplete = "output_truncated" if reason == "MAX_TOKENS" else "content_filtered"
+        return text_result(output, usage, raw.get("responseId"), incomplete_reason=incomplete)
 
     async def execute(self, request, context, model, upstream, headers):
         path = "/models/" + quote(model.removeprefix("models/"), safe="") + ":generateContent"
@@ -145,13 +149,14 @@ class Gemini(DiscoverableAdapter):
             if candidate.get("finishReason"):
                 stopped = True
                 final["candidates"] = [{"finishReason": candidate["finishReason"]}]
-            final["responseId"] = raw.get("responseId")
+            if raw.get("responseId"):
+                final["responseId"] = raw["responseId"]
         if not stopped:
             raise upstream_error(code="UPSTREAM_TRUNCATED_STREAM")
         final["candidates"][0]["content"] = {"parts": parts}
         result = self.result(final, msg_id)
         for item in result.output:
-            if item["type"] == "tool_call":
+            if result.status == "requires_action" and item["type"] == "tool_call":
                 yield Event(Kind.TOOL_COMPLETED, item_id=item["id"], item=item, call_id=item["call_id"], name=item["name"])
         yield Event(Kind.USAGE, usage=result.usage)
         yield Event(Kind.INCOMPLETE if result.status == "incomplete" else Kind.COMPLETED, result=result)

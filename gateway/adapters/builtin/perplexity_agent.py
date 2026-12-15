@@ -7,7 +7,7 @@ from gateway.auth import BEARER, NO_AUTH
 
 class PerplexityAgent(OpenAIChat):
     manifest = AdapterManifest(
-        id="perplexity-agent", name="Perplexity Sonar", operations=("llm",),
+        id="perplexity-agent", name="Perplexity Sonar", operations=("llm",), version="1.0.1",
         streaming=True, discovery=False, auth_schemes=(BEARER, NO_AUTH),
         endpoints={"llm": "/chat/completions"}, structured_output=True,
         usage_semantics="prompt includes provider citation_tokens; output excludes reasoning",
