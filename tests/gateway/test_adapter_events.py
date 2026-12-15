@@ -5,10 +5,17 @@ import httpx
 import pytest
 
 from core.models import KemoRequest
-from core.provider_contract import ProviderEventKind as Kind, RequestContext
+from core.provider_contract import ProviderEventKind as Kind, ProviderException, RequestContext
+from gateway.adapters.builtin.anthropic import Anthropic
+from gateway.adapters.builtin.cohere_chat import CohereChat
+from gateway.adapters.builtin.common import tool_call_id
+from gateway.adapters.builtin.gemini import Gemini
 from gateway.adapters.builtin.openai_chat import OpenAIChat
+from gateway.adapters.builtin.openai_responses import OpenAIResponses
+from gateway.adapters.builtin.perplexity_agent import PerplexityAgent
 from gateway.domain import Upstream
 from gateway.transport import Transport
+from tests.support.chat_adapters import chat_request, invoke as invoke_adapter, sse
 from tests.support.gateway import add_upstream, instance, key, register
 
 
@@ -79,8 +86,166 @@ def frames_for(adapter, arguments):
     }}]
 
 
+@pytest.mark.parametrize("adapter", [OpenAIChat, PerplexityAgent, CohereChat, OpenAIResponses])
+def test_late_call_id_and_empty_continuations_preserve_parallel_arguments(adapter):
+    arguments = ['{"city":"Beijing"}', '{"city":"Paris"}']
+    if adapter is OpenAIResponses:
+        frames = frames_for("openai-responses", arguments)
+        frames[0]["item"]["call_id"] = ""
+    elif adapter is CohereChat:
+        frames = frames_for("cohere-chat", arguments)
+        frames[1]["delta"]["message"]["tool_calls"]["id"] = ""
+        frames[6]["delta"]["message"]["tool_calls"].update(id="remote-0", type="")
+    else:
+        frames = frames_for("openai-chat", arguments)
+        frames[0]["choices"][0]["delta"]["tool_calls"][0]["id"] = ""
+        for frame in frames[2:-1]:
+            call = frame["choices"][0]["delta"]["tool_calls"][0]
+            call.update(type="", id="remote-0" if frame is frames[4] else "")
+            call["function"]["name"] = "lookup" if call["id"] else ""
+    events = invoke_adapter(adapter, lambda _: sse(*frames), chat_request(tools=[TOOL]), stream=True)
+    assert events[-1].result.status == "requires_action"
+    completed = [e.item for e in events if e.kind == Kind.TOOL_COMPLETED]
+    assert completed == [item for item in events[-1].result.output if item["type"] == "tool_call"]
+    assert len(completed) == 2
+    for i, item in enumerate(completed):
+        fragments = [e for e in events if e.kind == Kind.TOOL_ARGUMENTS_DELTA and e.item_id == item["id"]]
+        assert {e.call_id for e in fragments} == {item["call_id"]} == {tool_call_id(f"remote-{i}")}
+        assert "".join(e.delta for e in fragments) == item["arguments_raw"] == arguments[i]
+
+
+@pytest.mark.parametrize("adapter", [OpenAIChat, CohereChat, OpenAIResponses])
+def test_tool_identity_cannot_change_after_argument_event(adapter):
+    frames = frames_for(adapter.manifest.id, ['{"city":"A"}', '{"city":"B"}'])
+    if adapter is OpenAIResponses:
+        frames[-1]["response"]["output"][0]["call_id"] = "other"
+    elif adapter is CohereChat:
+        frames[6]["delta"]["message"]["tool_calls"]["id"] = "other"
+    else:
+        frames[4]["choices"][0]["delta"]["tool_calls"][0]["id"] = "other"
+    with pytest.raises(ProviderException) as exc:
+        invoke_adapter(adapter, lambda _: sse(*frames), chat_request(tools=[TOOL]), stream=True)
+    assert exc.value.error.details["reason"] == "UPSTREAM_INVALID_RESPONSE"
+
+
+@pytest.mark.parametrize("adapter", [OpenAIResponses, CohereChat, Anthropic])
+def test_incomplete_stream_has_no_executable_tool_event(adapter):
+    frames = frames_for(adapter.manifest.id, ['{"city":"A"}', '{"city":"B"}'])
+    if adapter is OpenAIResponses:
+        frames[-1]["type"] = "response.incomplete"
+        frames[-1]["response"]["status"] = "incomplete"
+    elif adapter is Anthropic:
+        frames[-2]["delta"]["stop_reason"] = "max_tokens"
+    else:
+        frames[-1]["delta"]["finish_reason"] = "MAX_TOKENS"
+    events = invoke_adapter(adapter, lambda _: sse(*frames), chat_request(tools=[TOOL]), stream=True)
+    assert events[-1].result.status == "incomplete"
+    assert not any(e.kind == Kind.TOOL_COMPLETED for e in events)
+    assert not any(item["type"] == "tool_call" for item in events[-1].result.output)
+
+
+def test_responses_incomplete_frame_without_nested_status_cannot_dispatch():
+    raw = {"output": [{"type": "function_call", "name": "lookup", "call_id": "id", "arguments": "{}"}],
+           "incomplete_details": {"reason": "max_output_tokens"}, "usage": {"input_tokens": 11, "output_tokens": 4}}
+    events = invoke_adapter(OpenAIResponses, lambda _: sse({"type": "response.incomplete", "response": raw}),
+                            chat_request(tools=[TOOL]), stream=True)
+    assert [e.kind for e in events] == [Kind.USAGE, Kind.INCOMPLETE]
+    assert events[-1].result.incomplete_details == {"reason": "output_truncated"}
+    assert events[-1].result.usage.total_tokens == 15 and not events[-1].result.output
+
+
+def test_responses_partial_call_invalidates_whole_parallel_turn():
+    frames = frames_for("openai-responses", ['{"city":"A"}', '{"city":"B"}'])
+    frames[-1]["response"]["output"][1]["status"] = "incomplete"
+    events = invoke_adapter(OpenAIResponses, lambda _: sse(*frames), chat_request(tools=[TOOL]), stream=True)
+    assert events[-1].kind == Kind.INCOMPLETE
+    assert [i["type"] for i in events[-1].result.output] == ["message"]
+    assert not any(e.kind == Kind.TOOL_COMPLETED for e in events)
+
+
+@pytest.mark.parametrize("duplicate", [True, False])
+def test_responses_rejects_conflicting_terminal_states(duplicate):
+    terminal = {"type": "response.completed", "response": {"status": "completed", "output": []}}
+    frames = [terminal, terminal] if duplicate else [dict(terminal, type="response.incomplete")]
+    with pytest.raises(ProviderException) as exc:
+        invoke_adapter(OpenAIResponses, lambda _: sse(*frames), stream=True)
+    assert exc.value.error.details["reason"] == "UPSTREAM_TERMINAL_MISMATCH"
+    assert not exc.value.error.retryable
+
+
+def test_anthropic_empty_object_is_valid_for_a_tool_without_parameters():
+    frames = [
+        {"type": "message_start", "message": {"type": "message", "usage": {}}},
+        {"type": "content_block_start", "index": 0, "content_block": {
+            "type": "tool_use", "id": "remote", "name": "clock", "input": {},
+        }},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}}, {"type": "message_stop"},
+    ]
+    tool = {"name": "clock", "description": "Tell time", "parameters": {"type": "object", "properties": {}}}
+    events = invoke_adapter(Anthropic, lambda _: sse(*frames), chat_request(tools=[tool]), stream=True)
+    call, = events[-1].result.output
+    assert call["arguments"] == {} and call["arguments_raw"] == "{}" and call["parse_error"] is None
+    assert [e.item for e in events if e.kind == Kind.TOOL_COMPLETED] == [call]
+
+
+def test_gemini_truncated_tool_retains_response_id_not_the_call():
+    frames = [
+        {"responseId": "remote", "candidates": [{"content": {"parts": [
+            {"functionCall": {"name": "lookup", "args": {"city": "A"}}},
+        ]}}]},
+        {"candidates": [{"finishReason": "MAX_TOKENS"}]},
+    ]
+    events = invoke_adapter(Gemini, lambda _: sse(*frames), chat_request(tools=[TOOL]), stream=True)
+    result = events[-1].result
+    assert result.provider_response_id == "remote" and result.incomplete_details == {"reason": "output_truncated"}
+    assert not result.output and not any(e.kind == Kind.TOOL_COMPLETED for e in events)
+
+
 def decode_events(response):
     return [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+
+
+def test_empty_chat_continuation_reaches_kemo_and_receipt_returns_upstream(tmp_path, monkeypatch):
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return sse(
+                {"choices": [{"delta": {"tool_calls": [{"index": 0, "type": "function", "id": "remote",
+                    "function": {"name": "lookup", "arguments": '{"city":'}}]}}]},
+                {"choices": [{"delta": {"tool_calls": [{"index": 0, "type": "", "id": "",
+                    "function": {"name": "", "arguments": '"Paris"}'}}]}, "finish_reason": "tool_calls"}]},
+            )
+        return sse({"choices": [{"delta": {"content": "received"}, "finish_reason": "stop"}]})
+
+    with instance(tmp_path, monkeypatch, handler) as (client, _):
+        add_upstream(client)
+        register(client, capabilities={"streaming": True, "tools": {"function_calling": True}})
+        token = key(client)["token"]
+        history = [{"type": "message", "id": "msg_user", "role": "user",
+                    "content": [{"type": "text", "text": "look up Paris"}]}]
+
+        def turn(identity):
+            response = client.post("/model/responses", headers={
+                "Authorization": "Bearer " + token, "X-Kemo-Protocol-Version": "2.0", "Idempotency-Key": identity,
+            }, json={"protocol_version": "2.0", "request_id": identity, "model": "stable", "stream": True,
+                     "tools": [TOOL], "parallel_tool_calls": False, "input": history})
+            assert response.status_code == 200, response.text
+            return decode_events(response)
+
+        events = turn("req_call")
+        assert events[-1]["response"]["status"] == "requires_action"
+        call, = [e["item"] for e in events if e["type"] == "tool_call.completed"]
+        assert call["arguments"] == {"city": "Paris"} and call["call_id"] == tool_call_id("remote")
+        history.extend([call, {"type": "tool_result", "id": "result_city", "name": "lookup",
+                               "call_id": call["call_id"], "content": [{"type": "text", "text": "verified"}]}])
+        assert turn("req_result")[-1]["response"]["status"] == "completed"
+    assert len(requests) == 2
+    assistant, receipt = requests[1]["messages"][-2:]
+    assert assistant["tool_calls"][0]["id"] == receipt["tool_call_id"] == call["call_id"]
+    assert receipt["content"] == "verified"
 
 
 @pytest.mark.parametrize("adapter", ["openai-chat", "anthropic-messages", "cohere-chat", "openai-responses"])

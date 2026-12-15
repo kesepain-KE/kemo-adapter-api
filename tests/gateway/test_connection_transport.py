@@ -7,11 +7,12 @@ import httpx
 import pytest
 import yaml
 
-from core.provider_contract import ProviderEventKind as Kind
+from core.provider_contract import ProviderEventKind as Kind, ProviderException
 from gateway.auth import RequestHeaders
 from gateway.domain import Upstream
 from gateway.store import Store
 from gateway.transport import Transport
+from tests.support.chat_adapters import UPSTREAM
 from tests.support.gateway import SECRET, add_upstream, chat_response, instance, mutate, register, state
 
 
@@ -22,8 +23,6 @@ from tests.support.gateway import SECRET, add_upstream, chat_response, instance,
     (httpx.RemoteProtocolError, "PROVIDER_BAD_RESPONSE"),
 ])
 def test_transport_errors_keep_safe_type_and_phase(exception, code):
-    from core.provider_contract import ProviderException
-
     def fail(request):
         raise exception(f"{SECRET} https://private.invalid/?api_key={SECRET}", request=request)
 
@@ -48,10 +47,46 @@ def test_transport_errors_keep_safe_type_and_phase(exception, code):
     asyncio.run(scenario())
 
 
+def read_events(*chunks):
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for chunk in chunks:
+                yield chunk
+
+    async def run():
+        transport = Transport(http_transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=Body())))
+        try:
+            return [event async for event in transport.events(UPSTREAM, "/chat/completions", {}, {})]
+        finally:
+            await transport.close()
+
+    return asyncio.run(run())
+
+
+def test_sse_limit_is_per_event_and_survives_split_delimiters():
+    payload = b"x" * (1024 * 1024 - len(b'data: {"text":""}'))
+    frame = b'data: {"text":"' + payload + b'"}'
+    expected = [{"text": payload.decode()}, {"text": "ok"}]
+    tail = b'data: {"text":"ok"}\n\n'
+    assert read_events(frame + b"\n\n" + tail) == expected
+    assert read_events(frame + b"\r", b"\n\r", b"\n" + tail) == expected
+    for suffix in (b" ", b" \n\n"):
+        with pytest.raises(ProviderException) as exc:
+            read_events(frame, suffix)
+        assert exc.value.error.details["reason"] == "UPSTREAM_EVENT_TOO_LARGE"
+
+
+def test_sse_only_wire_line_breaks_delimit_fields():
+    text = "左" + chr(8232) + "右"
+    raw = (':ping\r\ndata: {"text":\ndata: "' + text + '"}\n\r\n').encode()
+    assert read_events(raw) == read_events(*(bytes([b]) for b in raw)) == [{"text": text}]
+    with pytest.raises(ProviderException) as exc:
+        read_events(b':ping\ndata: {"partial":')
+    assert exc.value.error.details["reason"] == "UPSTREAM_TRUNCATED_EVENT"
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_response_body_disconnect_keeps_phase_and_closes_stream(stream):
-    from core.provider_contract import ProviderException
-
     closed = []
 
     class BrokenBody(httpx.AsyncByteStream):

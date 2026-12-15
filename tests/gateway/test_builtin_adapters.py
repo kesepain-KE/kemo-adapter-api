@@ -528,6 +528,73 @@ def test_openai_chat_stream_events_follow_protocol_contract():
     assert result.usage.total_tokens == 29
 
 
+@pytest.mark.parametrize("adapter", [OpenAIChat, PerplexityAgent])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("fields, expected", [
+    ({}, "alias"), ({"reasoning_content": None}, "alias"),
+    ({"reasoning_content": ""}, ""), ({"reasoning_content": "primary"}, "primary"),
+])
+def test_chat_reasoning_priority_and_empty_tool_type(adapter, stream, fields, expected):
+    message = {**fields, "reasoning": "alias", "tool_calls": [{
+        "index": 0, "id": "native", "type": "", "function": {"name": "lookup", "arguments": '{"city":"A"}'},
+    }]}
+    def handler(_):
+        choice = {"finish_reason": "tool_calls", "delta" if stream else "message": message}
+        return sse({"choices": [choice]}) if stream else httpx.Response(200, json=chat_response(choices=[choice]))
+
+    result = invoke(adapter, handler, chat_request(tools=[TOOL]), stream=stream)
+    if stream:
+        assert "".join(e.delta for e in result if e.kind == Kind.REASONING_CONTENT_DELTA) == expected
+        result = result[-1].result
+    assert result.status == "requires_action"
+    assert result.output[-1]["call_id"] == tool_call_id("native")
+    assert [i["content"] for i in result.output if i["type"] == "reasoning"] == ([expected] if expected else [])
+
+
+@pytest.mark.parametrize("bad_type", [False, 0, None, [], {}, "custom"])
+def test_chat_does_not_coerce_other_tool_types_to_function(bad_type):
+    call = {"index": 0, "id": "native", "type": bad_type, "function": {"name": "lookup", "arguments": "{}"}}
+    message = {"tool_calls": [call]}
+    result = OpenAIChat.result({"message": message, "finish_reason": "tool_calls"}, None, None)
+    assert result.status == "incomplete" and not result.output
+    with pytest.raises(ProviderException) as error:
+        invoke(OpenAIChat, lambda _: sse({"choices": [{"delta": message, "finish_reason": "tool_calls"}]}),
+               stream=True)
+    assert error.value.error.details["reason"] == "UPSTREAM_INVALID_RESPONSE"
+
+
+@pytest.mark.parametrize("adapter", [Anthropic, CohereChat, OpenAIResponses])
+@pytest.mark.parametrize("ids", [[""], ["  "], [None], ["same", "same"]])
+def test_tool_calls_must_have_distinct_nonempty_native_ids(adapter, ids):
+    if adapter is Anthropic:
+        raw = {"content": [{"type": "tool_use", "id": i, "name": "lookup", "input": {}} for i in ids]}
+    elif adapter is CohereChat:
+        raw = {"message": {"tool_calls": [
+            {"id": i, "function": {"name": "lookup", "arguments": "{}"}} for i in ids]}}
+    else:
+        raw = {"output": [{"type": "function_call", "call_id": i, "name": "lookup", "arguments": "{}"}
+                          for i in ids]}
+    with pytest.raises(ProviderException) as error:
+        adapter.result(raw)
+    assert error.value.error.details["reason"] == "UPSTREAM_INVALID_RESPONSE"
+    assert not error.value.error.retryable
+
+
+def test_gemini_same_tool_position_across_turns_can_be_replayed():
+    raw = {"candidates": [{"content": {"parts": [
+        {"functionCall": {"name": "lookup", "args": {"city": "A"}}},
+    ]}}]}
+    history = [chat_request().input[0]]
+    for i in range(2):
+        call = Gemini.result(raw).output[0]
+        history.extend([call, {"type": "tool_result", "id": f"result_{i}", "call_id": call["call_id"],
+                               "name": "lookup", "content": [{"type": "text", "text": f"answer {i}"}]}])
+    request = chat_request(input=history, tools=[TOOL])
+    assert request.input[1].call_id != request.input[3].call_id
+    contents = Gemini(None).encode(request, CONTEXT, "remote")["contents"]
+    assert [c["parts"][0]["functionResponse"]["response"]["result"] for c in contents[2::2]] == ["answer 0", "answer 1"]
+
+
 def test_openai_chat_stream_accepts_null_tool_call_fragments():
     events = invoke(OpenAIChat, lambda _: sse(
         {"id": "openai-stream", "choices": [{"index": 0, "delta": {"tool_calls": [{
@@ -692,11 +759,17 @@ def test_max_tokens_retry_once(stream, current, caplog):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_max_tokens_no_retry_without_hint(stream):
+@pytest.mark.parametrize("body", [
+    "model not available",
+    '{"error":{"type":"invalid_request_error","param":"tools","message":"invalid schema"}}',
+    "unsupported_parameter: temperature",
+    "max_tokens must be less than 2048",
+])
+def test_max_tokens_no_retry_without_hint(stream, body):
     calls = []
     def handler(request):
         calls.append(request)
-        return httpx.Response(400, text="model not available")
+        return httpx.Response(400, text=body)
     with pytest.raises(ProviderException):
         invoke(OpenAIChat, handler, chat_request(generation={"max_output_tokens": 64}), stream=stream)
     assert len(calls) == 1
@@ -828,6 +901,21 @@ def test_runtime_registers_new_builtins():
         "openai-video", "openai-files", "gemini-speech", "gemini-video",
         "kemo-v2", "kemo-v1",
     }
+
+
+def test_text_adapters_do_not_complete_blank_answers_or_reasoning_summaries():
+    blank = {"message": {"content": "   "}, "finish_reason": "stop"}
+    summary = {"type": "reasoning", "summary": [{"text": "consider"}]}
+    for result in (OpenAIChat.result(blank, None, None),
+                   Gemini.result({"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": " "}]}}]}),
+                   OpenAIResponses.result({"status": "completed", "output": [summary]})):
+        assert result.status == "incomplete" and result.incomplete_details == {"reason": "empty_output"}
+
+
+def test_missing_tool_does_not_produce_an_empty_requires_action():
+    for result in (CohereChat.result({"message": {}, "finish_reason": "TOOL_CALL"}),
+                   Anthropic.result({"content": [], "stop_reason": "tool_use"})):
+        assert result.status == "incomplete" and result.incomplete_details == {"reason": "missing_tool_call"}
 
 
 @pytest.mark.parametrize("stream", [False, True])

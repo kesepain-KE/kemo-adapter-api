@@ -13,7 +13,7 @@ from gateway.adapters.builtin.openai_chat import OpenAIChat
 from gateway.adapters.builtin.common import tool_call_id
 from gateway.runtime import freeze
 from gateway.transport import Transport
-from tests.support.chat_adapters import CONTEXT, TOOL, UPSTREAM, chat_request, chat_response, sse
+from tests.support.chat_adapters import CONTEXT, TOOL, UPSTREAM, chat_request, chat_response, invoke, sse
 
 
 KEY = deepseek_replay.KEY
@@ -97,7 +97,7 @@ def test_explicit_empty_reasoning_replays_without_fake_item(stream, with_message
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("choice", [{}, {"reasoning_content": None}])
+@pytest.mark.parametrize("choice", [{}, {"reasoning_content": None}, {"reasoning": "alias only"}])
 def test_null_or_missing_reasoning_does_not_dispatch(stream, choice):
     async def run():
         transport = Transport(http_transport=httpx.MockTransport(
@@ -115,6 +115,18 @@ def test_null_or_missing_reasoning_does_not_dispatch(stream, choice):
         finally:
             await transport.close()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_missing_native_call_id_never_becomes_a_replay_mapping(stream):
+    message = {"reasoning_content": "", "tool_calls": [dict(NATIVE_CALL, id="", type="")]}
+    response = invoke(OpenAIChat, lambda _: response_for(stream, message, "tool_calls"), request_for(),
+                      context=CONTEXT, upstream=UPSTREAM, stream=stream)
+    if stream:
+        assert not any(event.kind in {Kind.TOOL_ARGUMENTS_DELTA, Kind.TOOL_COMPLETED} for event in response)
+        response = response[-1].result
+    assert response.status == "incomplete" and KEY not in response.extensions
+    assert not any(item["type"] == "tool_call" for item in response.output)
 
 
 @pytest.mark.parametrize("turns", [
@@ -162,6 +174,11 @@ def test_gateway_replay_survives_same_vault_restart_but_rejects_catalog_change(t
             "extensions": {KEY: {"version": 1}},
         })
         token = key(client)["token"]
+        caps = client.get("/model/capabilities?model=stable", headers={
+            "Authorization": f"Bearer {token}", "X-Kemo-Protocol-Version": "2.0",
+        }).json()
+        marker = caps["extensions"]["tool_reasoning_replay"]
+        assert marker.startswith("reasoning_content:")
         first = send(client, token, "req_before_restart", request_for()).json()
         assert first.get("status") == "requires_action", first
 
@@ -176,4 +193,34 @@ def test_gateway_replay_survives_same_vault_restart_but_rejects_catalog_change(t
         mismatch = send(client, token, "req_after_catalog_change", replay).json()
         assert mismatch["status"] == "failed", mismatch
         assert mismatch["error"]["details"]["reason"] == "NATIVE_REPLAY_SCOPE_MISMATCH", mismatch
+        ordinary = chat_request(input=[USER], reasoning={"enabled": True, "effort": "high"},
+                                extensions={"tool_reasoning_replay": marker})
+        stale = send(client, token, "req_stale_profile", ordinary).json()
+        assert stale["status"] == "failed", stale
         assert len(bodies) == 2
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_ordinary_tool_reasoning_only_with_thinking_profile(enabled):
+    items = [USER, {"type": "reasoning", "id": "rs_check", "content": "lookup first"},
+             {"type": "message", "role": "assistant", "id": "msg_check",
+              "content": [{"type": "text", "text": "checking"}]}, CALL, TOOL_RESULT]
+    request = chat_request(input=items, tools=[TOOL], reasoning={"enabled": True, "effort": "high"})
+    upstream = replace(UPSTREAM, profile=freeze({"thinking_mode": enabled}))
+    messages = OpenAIChat(None).encode(request, CONTEXT, "remote", upstream)["messages"]
+    assert messages[-1]["tool_call_id"] == messages[-2]["tool_calls"][0]["id"]
+    if enabled:
+        assert messages[-2]["reasoning_content"] == "lookup first"
+        assert messages[-2]["content"][0]["text"] == "checking"
+    else:
+        assert "lookup first" not in str(messages)
+
+
+def test_thinking_alone_is_not_an_answer():
+    from gateway.adapters.builtin.anthropic import Anthropic
+    from gateway.adapters.builtin.cohere_chat import CohereChat
+    blocks = [{"type": "thinking", "thinking": "checking"}, {"type": "text", "text": "  "}]
+    for result in (Anthropic.result({"content": blocks, "stop_reason": "end_turn"}),
+                   CohereChat.result({"message": {"content": blocks}, "finish_reason": "COMPLETE"})):
+        assert result.status == "incomplete"
+        assert result.incomplete_details == {"reason": "empty_output"}
