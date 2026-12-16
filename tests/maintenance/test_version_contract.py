@@ -25,7 +25,7 @@ def test_release_version_is_valid_and_shared_with_frontend() -> None:
     version = data.get("version")
     protocol = data.get("protocol_version")
     assert isinstance(version, str) and SEMVER.fullmatch(version)
-    assert version == "2.3.0"
+    assert version == "2.3.1"
     assert isinstance(protocol, str) and re.fullmatch(r"\d+\.\d+", protocol)
 
     package = json.loads(
