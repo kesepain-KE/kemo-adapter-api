@@ -23,19 +23,6 @@ _MAX_SCHEMA_DEPTH = 32
 _MAX_SCHEMA_NODES = 4096
 _MAX_SCHEMA_ARRAY_ITEMS = 4096
 _SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_.:/-]+$")
-_PARSE_ERROR_KINDS = frozenset(
-    {
-        "missing_arguments",
-        "empty_arguments",
-        "invalid_arguments_type",
-        "non_object",
-        "arguments_too_large",
-        "arguments_too_complex",
-        "duplicate_key",
-        "non_finite_number",
-        "invalid_json",
-    }
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,12 +279,10 @@ def _safe_identifier(value: Any) -> str:
     return text if text and _SAFE_IDENTIFIER_RE.fullmatch(text) else ""
 
 
-def _safe_parse_error(value: Any) -> dict[str, str]:
-    kind = str(value.get("kind") or "").strip().casefold() if isinstance(value, Mapping) else ""
-    return {
-        "kind": kind if kind in _PARSE_ERROR_KINDS else "invalid_json",
-        "message": "工具参数解析失败",
-    }
+def _safe_parse_error(value: Any, raw: str | None) -> dict[str, Any]:
+    from provider.protocol.diagnostics import safe_parse_error
+
+    return safe_parse_error(value, raw_arguments=raw)
 
 
 def _matches_type(value: Any, expected: Any) -> bool:
@@ -442,10 +427,13 @@ def _schema_errors(
     return errors[:64]
 
 
-def validate_tool_call_output(output: Sequence[Any], tools: Sequence[Any]) -> list[dict[str, Any]]:
+def validate_tool_call_output(
+    output: Sequence[Any], tools: Sequence[Any], *, native_replay: bool = False,
+) -> list[dict[str, Any]]:
     """Validate all output tool calls and return only safe diagnostics."""
 
     from core.models import ToolCallItem
+    from provider.tool_arguments import normalize_shell_timeout
 
     schemas: dict[str, Mapping[str, Any]] = {}
     for tool in tools:
@@ -471,12 +459,14 @@ def validate_tool_call_output(output: Sequence[Any], tools: Sequence[Any]) -> li
             },
         }
         if item.parse_error is not None:
-            diagnostic["parse_error"] = _safe_parse_error(item.parse_error)
+            diagnostic["parse_error"] = _safe_parse_error(item.parse_error, item.arguments_raw)
         else:
             schema = schemas.get(item.name)
             if schema is None:
                 diagnostic["validation_error"] = {"kind": "unknown_tool"}
             else:
+                if not native_replay:
+                    normalize_shell_timeout(item, schema)
                 errors = _schema_errors(item.arguments, schema)
                 if errors:
                     diagnostic["validation_error"] = {"errors": errors}

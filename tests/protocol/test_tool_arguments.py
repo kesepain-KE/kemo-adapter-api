@@ -520,3 +520,64 @@ def test_schema_validation_does_not_silently_skip_array_tail() -> None:
     assert invalid
     errors = invalid[0]["validation_error"]["errors"]
     assert any(error.get("path") == "arguments.items[64]" for error in errors)
+
+
+def test_shell_normalization_and_unavailable_diagnostic_across_protocol():
+    from provider.protocol.diagnostics import safe_invalid_tool_details
+
+    request = KemoRequest(
+        protocol_version="2.0", request_id="req_shell_contract", attempt=1, model="test-model",
+        stream=True, system_prompt="", generation={"max_output_tokens": 32},
+        output={"modalities": ["text"]}, input=[MessageItem.text("user", "offline")],
+        tools=[ToolDefinition(name="shell", description="offline", parameters={
+            "type": "object", "properties": {
+                "timeout": {"type": "integer", "minimum": 1, "maximum": 120},
+                "command": {"type": "string"},
+            }, "required": ["command"],
+        })],
+    )
+    record = ExecutionRecord(
+        tenant_id="tenant", request_id=request.request_id, request_hash="hash",
+        response_id="resp_shell", model=request.model, provider_id="test", subject_id="subject",
+    )
+    gateway = GatewayExecutor.__new__(GatewayExecutor)
+
+    def terminal(timeout, *, advertised=True, native=False):
+        item = {"id": "call_shell", "call_id": "callid_shell", "name": "shell", "type": "tool_call",
+                "arguments": {"timeout": timeout, "command": "private-placeholder"}}
+        req = request if advertised else request.model_copy(update={"tools": []})
+        if native:
+            req = req.model_copy(update={"extensions": {"kemo_context_fidelity": {"enabled": True}}})
+        event = ProviderEvent(kind=ProviderEventKind.TOOL_COMPLETED, item=item)
+        valid = gateway._valid_stream_tool_call(req, event)
+        result = gateway._response_from_result(
+            req, record, ProviderResult(status="requires_action", output=[item]), SimpleNamespace(assets=None),
+        )
+        assert valid == (result.status == "requires_action")
+        return result
+
+    ok = terminal("60")
+    assert ok.output[0].arguments == {"timeout": 60, "command": "private-placeholder"}
+    assert terminal("60", native=True).status == "incomplete"
+    for value in ("60秒", "121", "0", False):
+        rejected = terminal(value)
+        assert rejected.status == "incomplete" and not rejected.output
+        details = safe_invalid_tool_details(dict(rejected.incomplete_details))
+        assert details["invalid_tool_calls"][0]["validation_error"]["errors"][0]["path"] == "arguments.timeout"
+    blocked = terminal("60", advertised=False)
+    assert not blocked.output
+    details = safe_invalid_tool_details(dict(blocked.incomplete_details))
+    assert "private-placeholder" not in str(details)
+    assert details["invalid_tool_calls"][0]["validation_error"] == {"kind": "unknown_tool"}
+    assert safe_invalid_tool_details(details) == details
+
+
+def test_invalid_escape_keeps_location_not_command_in_gateway_diagnostics():
+    raw = r'{"command":"private-placeholder\("}'
+    parsed = parse_tool_arguments(raw)
+    item = ToolCallItem(id="call_bad", call_id="callid_bad", name="shell",
+                        arguments_raw=raw, arguments={}, parse_error=parsed.parse_error)
+    diagnostic, = validate_tool_call_output([item], [])
+    assert diagnostic["parse_error"]["syntax"] == "invalid_escape"
+    assert diagnostic["parse_error"]["column"] == raw.index(chr(92)) + 1
+    assert "private-placeholder" not in str(diagnostic)

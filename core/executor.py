@@ -331,7 +331,9 @@ class GatewayExecutor:
                     response, request, reason="parallel_tool_limit",
                     details={"count": len(calls), "limit": limit},
                 )
-        invalid_calls = validate_tool_call_output(response.output, request.tools or [])
+        invalid_calls = validate_tool_call_output(
+            response.output, request.tools or [], native_replay="kemo_context_fidelity" in request.extensions,
+        )
         if invalid_calls and response.status in {
             "completed",
             "requires_action",
@@ -579,7 +581,9 @@ class GatewayExecutor:
             item = ToolCallItem.model_validate(provider_event.item)
         except Exception:
             return False
-        return not validate_tool_call_output([item], request.tools or [])
+        return not validate_tool_call_output(
+            [item], request.tools or [], native_replay="kemo_context_fidelity" in request.extensions,
+        )
 
     async def execute(
         self,
