@@ -5,51 +5,11 @@ from calendar import monthrange
 from concurrent.futures import Future
 from copy import deepcopy
 from datetime import datetime, time, timedelta, timezone
-from functools import lru_cache
-import re
 from time import monotonic
 from zoneinfo import ZoneInfo
 
-import yaml
-
 from gateway.currency import display_cost
-
-
-_USAGE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
-
-
-@lru_cache(maxsize=8192)
-def _usage(body):
-    # Cache immutable serialized evidence, not totals: updated evidence gets a new key.
-    return yaml.load(body, Loader=_USAGE_LOADER)
-
-
-_USAGE_LINES = re.compile(
-    r"^(cached_input_tokens|input_tokens|output_tokens|total_tokens):([^\n]*)$"
-    r"|^(?=\S)(?![a-z_][a-z0-9_]*:(?: |$)|- )",
-    re.MULTILINE,
-)
-_USAGE_COUNT = re.compile(r" (?:0|[1-9][0-9]*)")
-
-
-def _usage_scalars(body):
-    if not body:
-        return {}
-    # Metering dumps a block mapping with plain keys and decimal integers or null.
-    fields = _USAGE_LINES.findall(body)
-    if len(fields) != 4:
-        return _usage(body)
-    values = {}
-    for name, value in fields:
-        if not name or name in values:
-            return _usage(body)
-        if value == " null":
-            values[name] = None
-        elif _USAGE_COUNT.fullmatch(value):
-            values[name] = int(value)
-        else:
-            return _usage(body)
-    return values
+from storage import telemetry
 
 
 def new_metrics():
@@ -64,6 +24,14 @@ def new_metrics():
 
 
 def accumulate(metrics, row, usage):
+    if usage is None:
+        for name in metrics:
+            if name not in ("costs", "id", "name"):
+                metrics[name] += row[name]
+        if row["cost"] is not None:
+            costs = metrics["costs"]
+            costs[row["currency"]] = costs.get(row["currency"], 0) + row["cost"]
+        return
     metrics["calls"] += 1
     metrics["successful"] += row["status"] == "completed"
     metrics["finished"] += row["status"] != "running"
@@ -111,11 +79,11 @@ def _overview_window(db, start, end):
     # Both seeks use attempts_time. A moving clock only invalidates the
     # estimate when it changes which rows are inside the window.
     version, first, last = db.execute("""SELECT
-        (SELECT data_version FROM pragma_data_version),
+        (SELECT revision FROM telemetry_clock),
         (SELECT started_at FROM attempts WHERE started_at>=? ORDER BY started_at LIMIT 1),
         (SELECT started_at FROM attempts WHERE started_at<=? ORDER BY started_at DESC LIMIT 1)
     """, (start, end)).fetchone()
-    return (db, db.total_changes, version), first, last
+    return version, first, last
 
 
 def usage_overview(store, period, timezone_name, *, now=None, display_currency="USD"):
@@ -133,41 +101,32 @@ def usage_overview(store, period, timezone_name, *, now=None, display_currency="
     }
     since = start.astimezone(timezone.utc).isoformat() if start is not None else None
     until = now.astimezone(timezone.utc).isoformat()
-    clauses = ["(a.log_type='request' OR a.log_type IS NULL)", "a.started_at<=?"]
-    params = [until]
-    if since is not None:
-        clauses.append("a.started_at>=?")
-        params.append(since)
-    query = f"""SELECT a.deployment_id,a.upstream_id,a.upstream_name,a.model,a.key_id,a.key_name,a.status,
-        a.latency_ms,a.first_token_ms,u.body AS usage,u.source,c.cost,c.currency
-        FROM attempts a LEFT JOIN usage_evidence u USING(request_id,attempt_no)
-        LEFT JOIN cost_records c USING(request_id,attempt_no) WHERE {' AND '.join(clauses)}
-        ORDER BY a.started_at, a.rowid"""
-    with store._lock:
-        db = store._db
-        key = None
-        if not db.in_transaction:
-            version, first, last = _overview_window(db, since, until)
-            key = (version, period, timezone_name, display_currency, first, last)
-            cached = getattr(store, "_last_usage_overview", None)
-            if cached is not None and cached[0] == key:
-                return {**header, **deepcopy(cached[1])}
-        providers = db.execute("SELECT id,body FROM upstreams").fetchall()
-        keys = db.execute("SELECT id,body FROM downstream_keys").fetchall()
-        rows = db.execute(query, params).fetchall()
+    with store.reader() as db:
+        version, first, last = _overview_window(db, since, until)
+        key = (version, period, timezone_name, display_currency, first, last)
+        cached = getattr(store, "_last_usage_overview", None)
+        if cached is not None and cached[0] == key:
+            return {**header, **deepcopy(cached[1])}
+        snapshot = telemetry.read_window(db, since, until)
+        providers = dict(db.execute("SELECT id,body FROM upstreams"))
+        keys = dict(db.execute("SELECT id,body FROM downstream_keys"))
     total = new_metrics()
     groups = {"provider": {}, "model": {}, "key": {}}
     deployments = set()
-    provider_names = {row["id"]: yaml.safe_load(row["body"])["name"] for row in providers}
-    key_names = {row["id"]: yaml.safe_load(row["body"]).get("name") for row in keys}
-    for row in rows:
-        usage = _usage_scalars(row["usage"])
+
+    def label(cache, records, identity):
+        if identity not in cache:
+            cache[identity] = telemetry.decode(records.get(identity)).get("name")
+        return cache[identity]
+
+    provider_names, key_names = {}, {}
+    for _, row, usage in telemetry.expand(snapshot):
         accumulate(total, row, usage)
         deployments.add(row["deployment_id"])
         for dimension, identity, name in (
-            ("provider", row["upstream_id"], row["upstream_name"] or provider_names.get(row["upstream_id"]) or row["upstream_id"]),
+            ("provider", row["upstream_id"], row["upstream_name"] or label(provider_names, providers, row["upstream_id"]) or row["upstream_id"]),
             ("model", row["model"], row["model"]),
-            ("key", row["key_id"] or "/unattributed", row["key_name"] or key_names.get(row["key_id"])),
+            ("key", row["key_id"] or "/unattributed", row["key_name"] or label(key_names, keys, row["key_id"])),
         ):
             group = groups[dimension].get(identity)
             if group is None:
@@ -180,11 +139,7 @@ def usage_overview(store, period, timezone_name, *, now=None, display_currency="
                                       key=lambda item: (-item["calls"], item["id"]))
                      for dimension, values in groups.items()},
     }
-    if key is not None:
-        with store._lock:
-            current = (store._db, db.total_changes, db.execute("PRAGMA data_version").fetchone()[0])
-            if not db.in_transaction and current == version:
-                store._last_usage_overview = key, deepcopy(result)
+    store._last_usage_overview = key, deepcopy(result)
     return {**header, **result}
 
 
@@ -256,16 +211,8 @@ def _activity_snapshot(store, key, until, cached):
     zone = ZoneInfo(timezone_name)
     since = datetime.combine(start, time.min, zone).astimezone(timezone.utc).isoformat()
     before = datetime.combine(end, time.min, zone).astimezone(timezone.utc).isoformat()
-    query = """SELECT a.started_at,a.status,a.latency_ms,a.first_token_ms,
-        u.body AS usage,u.source,c.cost,c.currency FROM attempts a
-        LEFT JOIN usage_evidence u USING(request_id,attempt_no)
-        LEFT JOIN cost_records c USING(request_id,attempt_no)
-        WHERE (a.log_type='request' OR a.log_type IS NULL)
-        AND a.started_at>=? AND a.started_at<? AND a.started_at<=?
-        ORDER BY a.started_at"""
-    with store._lock:
-        db = store._db
-        version = [db.total_changes, db.execute("PRAGMA data_version").fetchone()[0]]
+    with store.reader() as db:
+        version = db.execute("SELECT revision FROM telemetry_clock").fetchone()[0]
         # Revalidate expired snapshots without scanning usage when the database is unchanged.
         if cached is not None and cached["version"] == version and db.execute("""SELECT 1 FROM attempts
             WHERE started_at>? AND started_at<=? AND started_at>=? AND started_at<?
@@ -273,15 +220,16 @@ def _activity_snapshot(store, key, until, cached):
             (cached["until"], until, since, before),
         ).fetchone() is None:
             return {**cached, "until": until, "fresh_until": monotonic() + _ACTIVITY_FRESH_SECONDS}
-        rows = db.execute(query, (since, before, until)).fetchall()
+        snapshot = telemetry.read_window(db, since, min(until, before), zone=zone, hourly=granularity == "hour")
     dates = [(start + timedelta(days=index)).isoformat() for index in range((end - start).days)]
     # A repeated DST hour shares one local clock bucket.
     buckets = {(date, hour): new_metrics()
                for date in dates for hour in (range(24) if granularity == "hour" else (None,))}
-    for row in rows:
-        at = datetime.fromisoformat(row["started_at"]).astimezone(zone)
+    for started, row, usage in telemetry.expand(snapshot):
+        if started >= before:
+            continue
+        at = datetime.fromisoformat(started).astimezone(zone)
         bucket = (at.date().isoformat(), at.hour if granularity == "hour" else None)
-        usage = _usage_scalars(row["usage"])
         accumulate(buckets[bucket], row, usage)
     return {
         "version": version, "until": until, "fresh_until": monotonic() + _ACTIVITY_FRESH_SECONDS,

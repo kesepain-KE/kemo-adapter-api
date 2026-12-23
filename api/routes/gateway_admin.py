@@ -148,7 +148,7 @@ def patch_collection(current, name, identity, value, *, create=False, delete=Fal
 async def console(request: Request, principal=Depends(require_admin), include_attempts: bool = True):
     registry = runtime(request)
     current = registry.store.catalog()
-    attempts = registry.store.attempts(100) if include_attempts else []
+    attempts = await asyncio.to_thread(registry.store.attempts, 100) if include_attempts else []
     extensions = extension_catalog(registry)
     builtins = [{**cls.manifest.model_dump(mode="json"), "source": "builtin",
                  "modalities": adapter_modalities(cls)} for cls in BUILTINS]
@@ -546,8 +546,8 @@ async def logs(request: Request, limit: int = Query(100, ge=1, le=200), offset: 
     if start and end and start > end:
         raise HTTPException(422, "结束时间不能早于开始时间")
     registry = runtime(request)
-    items = registry.store.attempts(
-        limit, offset, model, start=start.astimezone(timezone.utc).isoformat() if start else None,
+    items = await asyncio.to_thread(
+        registry.store.attempts, limit, offset, model, start=start.astimezone(timezone.utc).isoformat() if start else None,
         end=end.astimezone(timezone.utc).isoformat() if end else None, status=status, task=task, log_type=log_type,
     )
     for item in items:

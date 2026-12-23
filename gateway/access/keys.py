@@ -119,7 +119,9 @@ class KeyService:
         if context.gateway_key_id is None:
             return
         with self.store.transaction() as db:
-            if db.execute("SELECT 1 FROM admission WHERE response_id=?", (context.response_id,)).fetchone():
+            if db.execute("""SELECT 1 FROM admission WHERE response_id=?
+                             UNION ALL SELECT 1 FROM settled_ids WHERE response_id=? LIMIT 1""",
+                          (context.response_id, context.response_id)).fetchone():
                 return
             row = db.execute("SELECT body FROM downstream_keys WHERE id=?", (context.gateway_key_id,)).fetchone()
             if row is None:  # Explicit bootstrap credentials, never persisted as downstream keys.
@@ -158,8 +160,9 @@ class KeyService:
                 if any(p.currency != currency or p.input_per_million is None or p.output_per_million is None for p in prices):
                     raise KeyPolicyError("预算限额需要所有候选 Deployment 的同币种价格")
                 reserved_cost = bound * max_attempts * max(max(p.input_per_million, p.output_per_million) for p in prices) / 1_000_000
-                spent = db.execute("SELECT COALESCE(SUM(reserved_cost),0) FROM admission WHERE key_id=?",
-                                   (context.gateway_key_id,)).fetchone()[0]
+                spent = db.execute("""SELECT COALESCE(SUM(reserved_cost),0) +
+                    (SELECT COALESCE(SUM(spent),0) FROM key_usage_ledger WHERE key_id=?)
+                    FROM admission WHERE key_id=?""", (context.gateway_key_id, context.gateway_key_id)).fetchone()[0]
                 if spent + reserved_cost > policy["budget"]:
                     raise KeyPolicyError("密钥预算不足")
             db.execute("INSERT INTO admission VALUES(?,?,?,?,?,?,0)", (
@@ -169,19 +172,14 @@ class KeyService:
     def settle(self, context, *, db=None):
         transaction = self.store.transaction() if db is None else nullcontext(db)
         with transaction as db:
-            totals = db.execute("""SELECT SUM(u.body IS NULL) AS missing FROM attempts a
-                LEFT JOIN usage_evidence u USING(request_id,attempt_no) WHERE a.response_id=?""",
-                (context.response_id,)).fetchone()
-            usages = [yaml.safe_load(r[0]) for r in db.execute(
-                "SELECT u.body FROM usage_evidence u JOIN attempts a USING(request_id,attempt_no) WHERE a.response_id=?", (context.response_id,))]
-            known_tokens = bool(usages) and all(
-                u.get("total_tokens") is not None and "total_tokens" in u["measurement"]["exact_fields"] for u in usages
-            )
-            costs = db.execute("""SELECT SUM(c.cost),MIN(c.complete),COUNT(*) FROM cost_records c
-                JOIN attempts a USING(request_id,attempt_no) WHERE a.response_id=?""", (context.response_id,)).fetchone()
+            totals = db.execute("""SELECT SUM(total_tokens) AS tokens,
+                MIN(metric_ready AND total_exact IS 1 AND total_tokens IS NOT NULL) AS exact,
+                SUM(cost_amount) AS cost,
+                MIN(metric_ready AND cost_amount IS NOT NULL AND cost_complete IS 1 AND usage_source IS NOT NULL) AS complete
+                FROM attempts WHERE response_id=?""", (context.response_id,)).fetchone()
             row = db.execute("SELECT reserved_tokens,reserved_cost FROM admission WHERE response_id=?", (context.response_id,)).fetchone()
             if row:
                 db.execute("UPDATE admission SET reserved_tokens=?,reserved_cost=?,finished=1 WHERE response_id=?", (
-                    sum(u["total_tokens"] for u in usages) if known_tokens and not totals["missing"] else row[0],
-                    costs[0] if costs[2] and costs[1] and not totals["missing"] else row[1], context.response_id,
+                    totals["tokens"] if totals["exact"] else row[0],
+                    totals["cost"] if totals["complete"] else row[1], context.response_id,
                 ))

@@ -46,6 +46,8 @@ class AttemptTrace:
     secrets: tuple[str, ...] = ()
     capture_details: bool = True
     private_replay: bool = False
+    detail_scope: str = ""
+
     @contextmanager
     def capture(self):
         token = current_trace.set(self)

@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 import sqlite3
@@ -12,6 +13,18 @@ from gateway.diagnostics import request_activity, usage_overview
 from gateway.store import Store, dump
 from tests.support.admin import ADMIN_HEADERS, CALLER_HEADERS, admin_settings
 from tests.support.gateway import add_upstream, instance, mutate
+
+
+def trace_readers(store, statements, monkeypatch):
+    reader = store.reader
+
+    @contextmanager
+    def traced():
+        with reader() as db:
+            db.set_trace_callback(statements.append)
+            yield db
+
+    monkeypatch.setattr(store, "reader", traced)
 
 
 def record(store, identity, at, *, log_type="request", status="completed", usage=None,
@@ -396,7 +409,7 @@ def test_activity_cache_revalidates_without_rescanning_and_keeps_response_clock_
         record(store, "usd", now, cost=.25, usage={"total_tokens": 0})
         record(store, "eur", now, cost=.5, currency="EUR", status="failed")
         record(store, "probe", now, log_type="capability-probe")
-        store._db.set_trace_callback(statements.append)
+        trace_readers(store, statements, monkeypatch)
         first = request_activity(store, "week", "UTC", now=now, **query)
         assert first["hours"][35]["future"] is True
         assert first["hours"][34]["costs"] == {"USD": .25, "EUR": .5}
@@ -440,7 +453,7 @@ def test_activity_concurrent_misses_join_one_full_query(tmp_path, monkeypatch):
     now = datetime.now(timezone.utc)
     record(store, "attempt", now, usage={"total_tokens": 21})
     statements = []
-    store._db.set_trace_callback(statements.append)
+    trace_readers(store, statements, monkeypatch)
     aggregating, waiting, release = Event(), Event(), Event()
     accumulate = diagnostics.accumulate
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -19,6 +19,7 @@ import yaml
 from .domain import Catalog
 from .model_names import public_model_name
 from gateway.auth import legacy_scheme
+from storage import details, telemetry
 from storage.read_cache import ReadCache
 
 
@@ -77,10 +78,18 @@ def _same_value(left, right):
 
 
 class Store:
-    def __init__(self, root: Path, *, detail_retention_hours=24):
+    def __init__(self, root: Path, *, detail_retention_hours=24, backed_up=False):
         root.mkdir(parents=True, exist_ok=True)
         self.path = root / "gateway.sqlite3"
+        fresh = not self.path.exists() or not self.path.stat().st_size
+        if not fresh and not backed_up:
+            with closing(sqlite3.connect(self.path)) as previous:
+                if previous.execute("SELECT 1 FROM sqlite_master WHERE name='attempt_details'").fetchone():
+                    from storage.maintenance import snapshot
+                    snapshot(root, ("gateway.sqlite3", "details/attempt_details.sqlite3"))
         self._db = sqlite3.connect(self.path, check_same_thread=False, timeout=10)
+        if fresh:
+            self._db.execute("PRAGMA auto_vacuum=INCREMENTAL")
         self._db.row_factory = sqlite3.Row
         self._lock = threading.RLock()
         self._activity_lock = threading.Lock()
@@ -122,9 +131,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS audit(
                 id INTEGER PRIMARY KEY, at TEXT NOT NULL, actor TEXT NOT NULL,
                 action TEXT NOT NULL, target TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS attempt_details(
-                request_id TEXT NOT NULL, attempt_no INTEGER NOT NULL,
-                body TEXT NOT NULL, PRIMARY KEY(request_id,attempt_no));
+            CREATE TABLE IF NOT EXISTS detail_store(id TEXT PRIMARY KEY);
             CREATE INDEX IF NOT EXISTS attempts_time ON attempts(started_at);
         """)
         # Existing installations retain their keys and attempt history.
@@ -140,7 +147,39 @@ class Store:
             if name not in columns:
                 self._db.execute(f"ALTER TABLE attempts ADD COLUMN {name} {definition}")
         self._db.commit()
-        self._migrate_model_names()
+        try:
+            details.attach(self._db, root)
+            telemetry.install(self._db)
+            self.refresh_metrics(startup=True)
+            self._migrate_model_names()
+        except BaseException:
+            self._db.close()
+            raise
+
+    @contextmanager
+    def reader(self):
+        db = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            yield db
+        finally:
+            db.close()
+
+    def refresh_metrics(self, *, startup=False):
+        # Work per transaction is bounded. Incomplete projections fall back to raw evidence.
+        while True:
+            with self.transaction() as db:
+                count = telemetry.backfill(db)
+            if not startup or count < 1000:
+                break
+        with self.reader() as db:
+            hours = [row[0] for row in db.execute(
+                "SELECT hour FROM dirty_hours ORDER BY hour LIMIT ?", (-1 if startup else 12,))]
+        for hour in hours:
+            with self.transaction() as db:
+                telemetry.rebuild_hour(db, hour)
 
     def _migrate_auth_schemes(self):
         changes = []
@@ -256,15 +295,26 @@ class Store:
         normal_cutoff = (now - timedelta(hours=self.detail_retention_hours)).isoformat()
         failed_hours = max(self.detail_retention_hours, FAILED_DETAIL_RETENTION_HOURS)
         failed_cutoff = (now - timedelta(hours=failed_hours)).isoformat()
-        db.execute("""DELETE FROM attempt_details WHERE (request_id,attempt_no) IN (
-            SELECT request_id,attempt_no FROM attempts
-            WHERE started_at < CASE WHEN status='failed' THEN ? ELSE ? END)""",
-            (failed_cutoff, normal_cutoff))
-        self._next_details_cleanup = time.monotonic() + 300
+        removed = db.execute("""DELETE FROM cold.attempt_details WHERE rowid IN (
+            SELECT d.rowid FROM cold.attempt_details d CROSS JOIN attempts a USING(request_id,attempt_no)
+            WHERE a.started_at < CASE WHEN a.status='failed' THEN ? ELSE ? END LIMIT 64)""",
+            (failed_cutoff, normal_cutoff)).rowcount
+        self._next_details_cleanup = time.monotonic() + (0 if removed == 64 else 300)
+        return removed
 
     def cleanup_expired_details(self):
+        for _ in range(16):
+            with self.transaction() as db:
+                if self.prune_details(db) != 64:
+                    break
         with self.transaction() as db:
-            self.prune_details(db)
+            telemetry.archive(db, time.time() - 86400)
+        self.refresh_metrics()
+        with self._lock:
+            for schema in ("main", "cold"):
+                free = self._db.execute(f"PRAGMA {schema}.freelist_count").fetchone()[0]
+                if free >= 512 and 4 * free >= self._db.execute(f"PRAGMA {schema}.page_count").fetchone()[0]:
+                    self._db.execute(f"PRAGMA {schema}.incremental_vacuum(512)").fetchall()
 
     def attempts(self, limit=100, offset=0, model: str | None = None, *,
                  start=None, end=None, status=None, task=None, log_type=None):
@@ -281,24 +331,25 @@ class Store:
             FROM attempts a LEFT JOIN usage_evidence u USING(request_id,attempt_no)
             LEFT JOIN cost_records c USING(request_id,attempt_no) {where}
             ORDER BY a.started_at DESC,a.attempt_no DESC LIMIT ? OFFSET ?"""
-        with self._lock:
-            rows = self._db.execute(query, (*params, limit, offset)).fetchall()
-            return [{**dict(r), "price": yaml.safe_load(r["price"]), "usage": yaml.safe_load(r["usage"]) if r["usage"] else None} for r in rows]
+        with self.reader() as db:
+            rows = db.execute(query, (*params, limit, offset)).fetchall()
+        internal = {*telemetry.COLUMNS, "metric_ready"}
+        return [{**{k: r[k] for k in r.keys() if k not in internal},
+                 "price": telemetry.decode(r["price"]),
+                 "usage": telemetry.decode(r["usage"]) if r["usage"] else None} for r in rows]
 
     def attempt_detail(self, request_id, attempt_no):
-        with self._lock:
-            row = self._db.execute(
-                "SELECT body FROM attempt_details WHERE request_id=? AND attempt_no=?",
-                (request_id, attempt_no),
-            ).fetchone()
-            exists = self._db.execute(
-                "SELECT 1 FROM attempts WHERE request_id=? AND attempt_no=?", (request_id, attempt_no),
-            ).fetchone()
-        if exists is None:
-            raise LookupError("调用记录不存在")
-        if row is None:
-            return None
-        body = zlib.decompress(row[0]) if isinstance(row[0], bytes) else row[0]
+        with self.reader() as db:
+            db.execute("ATTACH DATABASE ? AS cold", (
+                (self.path.parent / "details/attempt_details.sqlite3").resolve().as_uri() + "?mode=ro",))
+            row = db.execute("""SELECT a.key_id,d.body FROM attempts a LEFT JOIN cold.attempt_details d
+                USING(request_id,attempt_no) WHERE a.request_id=? AND a.attempt_no=?""",
+                (request_id, attempt_no)).fetchone()
+            if row is None:
+                raise LookupError("调用记录不存在")
+            if row["body"] is None:
+                return None
+            body = details.unpack(db, row["body"], row["key_id"] or "")
         try:
             return json.loads(body)
         except json.JSONDecodeError:

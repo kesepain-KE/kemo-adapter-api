@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import json
 import time
-import zlib
+from storage import details, telemetry
 import yaml
 
 from core.models import Usage, UsageMeasurement
 from gateway.domain import Price
-from gateway.store import Store, dump, utc_now
+from gateway.store import Store, utc_now
 from gateway.token_counting import estimate_usage
 from gateway.tracing import AttemptTrace, document
 
@@ -72,18 +72,13 @@ class Metering:
         return self.store.attempt_detail(request_id, attempt_no)
 
     def _encode_detail(self, trace):
-        return zlib.compress(
-            json.dumps(trace.payload(self.log_detail_max_bytes), ensure_ascii=False).encode("utf-8"),
-        )
-
-    @staticmethod
-    def _insert_detail(db, response_id, no, body):
-        db.execute("INSERT INTO attempt_details VALUES(?,?,?)", (response_id, no, body))
+        raw = json.dumps(trace.payload(self.log_detail_max_bytes), ensure_ascii=False, separators=(",", ":"))
+        return details.pack(raw.encode("utf-8"), trace.detail_scope)
 
     def save_detail(self, response_id, no, trace):
         body = self._encode_detail(trace)
         with self.store.transaction() as db:
-            self._insert_detail(db, response_id, no, body)
+            details.insert(db, response_id, no, body)
 
     def release_trace(self, response_id, no):
         self._active.pop((response_id, no), None)
@@ -93,10 +88,9 @@ class Metering:
         trace = AttemptTrace(
             document(request), tenant_id=context.tenant_id, operation=method,
             capture_details=self.log_detail_mode != "off" and not private_replay,
-            private_replay=private_replay,
+            private_replay=private_replay, detail_scope=context.gateway_key_id or "",
         )
         with self.store.transaction() as db:
-            self.store.prune_details(db)
             key = db.execute("SELECT body FROM downstream_keys WHERE id=?", (context.gateway_key_id,)).fetchone()
             key_name = yaml.safe_load(key[0]).get("name") if key else None
             db.execute("""INSERT INTO attempts(
@@ -105,7 +99,7 @@ class Metering:
                 task,log_type,subject_id,key_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
                 context.response_id, no, context.response_id, deployment.id, upstream.id,
                 deployment.public_model, context.gateway_key_id, utc_now(), "running",
-                dump(deployment.price.model_dump()),
+                deployment.price.model_dump_json(),
                 credential.id if credential else None, getattr(upstream, "name", "") or upstream.id, deployment.upstream_model,
                 task, context.subject_id if context.subject_id in {"model-test", "capability-probe"} else "request",
                 context.subject_id, key_name,
@@ -136,6 +130,8 @@ class Metering:
                 self.log_detail_mode == "full" or (self.log_detail_mode == "errors" and (error or cancelled))
             ):
                 body = self._encode_detail(trace)
+            evidence = usage.model_dump_json()
+            scalars = telemetry.values(usage.model_dump(mode="json"), source, amount, deployment.price.currency, int(complete))
             with self.store.transaction() as db:
                 db.execute("""UPDATE attempts SET status=?,latency_ms=?,error_code=?,first_token_ms=?,tokenizer=?
                     WHERE request_id=? AND attempt_no=?""", (
@@ -144,13 +140,14 @@ class Metering:
                     error.code if error else None, trace.first_token_ms, tokenizer_name, context.response_id, no,
                 ))
                 db.execute("INSERT INTO usage_evidence VALUES(?,?,?,?)", (
-                    context.response_id, no, source, dump(usage.model_dump(mode="json")),
+                    context.response_id, no, source, evidence,
                 ))
                 db.execute("INSERT INTO cost_records VALUES(?,?,?,?,?)", (
                     context.response_id, no, amount, deployment.price.currency, int(complete),
                 ))
+                db.execute(telemetry.UPDATE, (*scalars, context.response_id, no))
                 if body is not None:
-                    self._insert_detail(db, context.response_id, no, body)
+                    details.insert(db, context.response_id, no, body)
                 if settle is not None:
                     settle(db)
         finally:

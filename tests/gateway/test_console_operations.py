@@ -399,7 +399,7 @@ def test_stream_terminal_and_settlement_do_not_wait_for_success_detail(
             raise zlib.error("test detail encoding failed")
         return zlib.compress(body)
 
-    monkeypatch.setattr("gateway.metering.zlib", SimpleNamespace(compress=compress))
+    monkeypatch.setattr("storage.details.zlib", SimpleNamespace(compress=compress, decompress=zlib.decompress))
     frames = [
         {"id": "upstream", "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": "stop"}]},
         {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2}},
@@ -564,6 +564,8 @@ def test_body_retention_keeps_historical_summary(tmp_path, monkeypatch):
             db.execute("INSERT INTO attempt_details VALUES('old',1,?)", (dump({"request": "old body"}),))
         assert invoke(client, create_key(client)["token"], "req_prune").json()["status"] == "completed"
         assert len(client.get("/admin/api/logs").json()["items"]) == 2
+        assert client.get("/admin/api/logs/old/1").json()["detail"] == {"request": "old body"}
+        app.state.registry.store.cleanup_expired_details()
         assert client.get("/admin/api/logs/old/1").json()["detail"] is None
 
 

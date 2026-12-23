@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager, suppress
 from functools import partial
 import hashlib
 import json
+import logging
 import mimetypes
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -163,7 +164,10 @@ def create_app(
     async def cleanup_log_details():
         await asyncio.sleep(30)
         while True:
-            await asyncio.to_thread(catalog_store.cleanup_expired_details)
+            try:
+                await asyncio.to_thread(catalog_store.cleanup_expired_details)
+            except Exception:
+                logging.getLogger(__name__).exception("日志维护失败，将在下一周期重试")
             await asyncio.sleep(300)
 
     @asynccontextmanager
@@ -331,10 +335,17 @@ def create_app(
     return app
 
 
-app = create_app()
+def __getattr__(name):
+    # Importing the factory (tests, tooling, preflight) must never open a live database.
+    if name != "app":
+        raise AttributeError(name)
+    global app
+    app = create_app()
+    return app
 
 
 if __name__ == "__main__":
     import uvicorn
 
+    app = create_app()
     uvicorn.run(app, host=app.state.settings.host, port=app.state.settings.port)
