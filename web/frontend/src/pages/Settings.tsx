@@ -1,17 +1,34 @@
-import { lazy, Suspense, useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { Check, ChevronRight, RefreshCw, RotateCw, Save } from 'lucide-react'
 import { api, useAction, useConsole } from '../console'
 import type { Entity } from '../console'
+import { KemoIcon } from '../components/KemoIcon'
+import { SelectionPill } from '../components/SelectionPill'
 import { PageHeader, Toggle, useToast } from '../components/UI'
 import { ErrorBar, Field } from '../components/Form'
 import { getLanguage, languages, setLanguage, t } from '../i18n'
+import {
+  densityLabels,
+  fontSizeLabels,
+  setDensity,
+  setFontSize,
+  setTheme,
+  useAppearance,
+  type Density,
+  type FontSize,
+} from '../store/appearance'
+import { revealTheme } from '../utils/revealTheme'
+import { manualRefresh } from '../utils/refreshFeedback'
 import { Select } from '../components/Select'
 import { AboutSettings, DeveloperSettings } from './AboutSettings'
 
 const LicensesSettings = lazy(() => import('./LicensesSettings'))
 
 const groups: Record<string, string[][]> = {
-  preferences: [['language', '显示语言']],
+  preferences: [
+    ['language', '显示语言'],
+    ['appearance', '主题与比例'],
+  ],
   gateway: [
     ['runtime', '运行策略'],
     ['startup', '启动配置'],
@@ -38,13 +55,15 @@ export default function Settings() {
   })
   const tabs = [['preferences', '界面偏好'], ['gateway', '网关配置'], ['prompt', '最高系统提示词'], ['system', '系统维护'], ['about', '关于']]
   return <div className="page settings-page"><PageHeader title="设置" />
-    <div className="page-tabs settings-tabs" role="tablist" aria-label={t('设置栏目')}>
+    <div className="page-tabs settings-tabs pill-host" role="tablist" aria-label={t('设置栏目')}>
+      <SelectionPill value={tab} elastic />
       {tabs.map(([id, label]) =>
         <button key={id} id={`settings-${id}`} role="tab" aria-selected={tab === id} aria-controls={`settings-content-${id}`} onClick={() => {
           setTab(id); setVisited(current => current.includes(id) ? current : [...current, id])
         }}>{t(label)}</button>)}
     </div><div className="settings-workspace">
-    <nav className="settings-group-nav" aria-label={t(tabs.find(([id]) => id === tab)![1])}>
+    <nav className="settings-group-nav pill-host" aria-label={t(tabs.find(([id]) => id === tab)![1])}>
+      <SelectionPill value={`${tab}:${selected[tab]}`} elastic />
       {groups[tab].filter(([id]) => id !== 'startup' || data!.permissions.can_restart).map(([id, label]) =>
         <button key={id} id={`settings-group-${tab}-${id}`} type="button" aria-current={selected[tab] === id ? 'page' : undefined}
           aria-controls={`settings-content-${tab}`} onClick={() => setSelected(current => ({ ...current, [tab]: id }))}>
@@ -53,7 +72,7 @@ export default function Settings() {
         </button>)}
     </nav><div className="settings-panels">{visited.map(id => <div key={id} id={`settings-content-${id}`} role="tabpanel" hidden={tab !== id}
       aria-labelledby={`settings-${id}`} className="settings-content">
-      {id === 'preferences' && <Preferences />}
+      {id === 'preferences' && <Preferences section={selected.preferences} />}
       {id === 'gateway' && <GatewaySettings section={selected.gateway} />}
       {id === 'prompt' && <SystemPrompt />}
       {id === 'system' && <SystemMaintenance section={selected.system} />}
@@ -65,15 +84,109 @@ export default function Settings() {
   </div>
 }
 
-function Preferences() {
-  return <section className="settings-section"><div className="card settings-section-body">
-    <div className="panel-head"><h2 className="panel-title">{t('显示语言')}</h2></div><div className="panel-body preference-row">
-    <h3>{t('语言')}</h3>
-    <Field label="显示语言">
-      <Select className="language-select" value={getLanguage()} onChange={value => setLanguage(value as typeof languages[number]['code'])}
-        options={languages.map(language => ({ value: language.code, label: language.name }))} />
-    </Field>
-  </div></div></section>
+function Preferences({ section }: { section: string }) {
+  const appearance = useAppearance()
+  return <>
+    <section className="settings-section" hidden={section !== 'language'}><div className="card settings-section-body">
+      <div className="panel-head"><h2 className="panel-title">{t('显示语言')}</h2></div><div className="panel-body preference-row">
+      <h3>{t('语言')}</h3>
+      <Field label="显示语言">
+        <Select className="language-select" value={getLanguage()} onChange={value => setLanguage(value as typeof languages[number]['code'])}
+          options={languages.map(language => ({ value: language.code, label: language.name }))} />
+      </Field>
+    </div></div></section>
+    <section className="settings-section" hidden={section !== 'appearance'}>
+      <div className="card settings-section-body">
+        <div className="panel-head"><h2 className="panel-title">{t('主题与比例')}</h2></div>
+        <div className="panel-body appearance-settings-body">
+          <div className="appearance-row">
+            <div className="appearance-copy">
+              <h3>{t('网页主题')}</h3>
+              <p>{t('高级白与高级黑使用相同布局，可随时切换。')}</p>
+            </div>
+            <div className="theme-choice-group" role="radiogroup" aria-label={t('界面主题')}>
+              <button
+                type="button"
+                className={`theme-choice${appearance.theme === 'light' ? ' active' : ''}`}
+                role="radio"
+                aria-label={t('高级白')}
+                aria-checked={appearance.theme === 'light'}
+                onClick={event => revealTheme(event.currentTarget, () => setTheme('light'))}
+              >
+                <span className="theme-preview light" data-theme="light" aria-hidden="true">
+                  <span className="tp-side" /><span className="tp-top" /><span className="tp-card" />
+                </span>
+                <span className="theme-choice-copy">
+                  <span><strong>{t('高级白')}</strong><span>{t('中性白灰 · 清晰轻盈')}</span></span>
+                  <KemoIcon name="check" className="theme-choice-check" size={14} />
+                </span>
+              </button>
+              <button
+                type="button"
+                className={`theme-choice${appearance.theme === 'dark' ? ' active' : ''}`}
+                role="radio"
+                aria-label={t('高级黑')}
+                aria-checked={appearance.theme === 'dark'}
+                onClick={event => revealTheme(event.currentTarget, () => setTheme('dark'))}
+              >
+                <span className="theme-preview dark" data-theme="dark" aria-hidden="true">
+                  <span className="tp-side" /><span className="tp-top" /><span className="tp-card" />
+                </span>
+                <span className="theme-choice-copy">
+                  <span><strong>{t('高级黑')}</strong><span>{t('柔和黑灰 · 沉静专注')}</span></span>
+                  <KemoIcon name="check" className="theme-choice-check" size={14} />
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="appearance-row">
+            <div className="appearance-copy">
+              <h3>{t('界面字号')}</h3>
+              <p>{t('文字与关键控件同步缩放。')}</p>
+            </div>
+            <div className="font-choice-group pill-host" role="radiogroup" aria-label={t('界面字号')}>
+              <SelectionPill value={appearance.fontSize} elastic selector="button[aria-checked='true']" />
+              {(['small', 'medium', 'large'] as FontSize[]).map(size => (
+                <button
+                  key={size}
+                  type="button"
+                  role="radio"
+                  aria-checked={appearance.fontSize === size}
+                  className={appearance.fontSize === size ? 'active' : ''}
+                  onClick={() => setFontSize(size)}
+                >
+                  <b>{t(fontSizeLabels[size])}</b>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="appearance-row">
+            <div className="appearance-copy">
+              <h3>{t('界面密度')}</h3>
+              <p>{t('调整列表、导航与表单的垂直留白。')}</p>
+            </div>
+            <div className="font-choice-group pill-host" role="radiogroup" aria-label={t('界面密度')}>
+              <SelectionPill value={appearance.density} elastic selector="button[aria-checked='true']" />
+              {(['comfortable', 'compact', 'dense'] as Density[]).map(density => (
+                <button
+                  key={density}
+                  type="button"
+                  role="radio"
+                  aria-checked={appearance.density === density}
+                  className={appearance.density === density ? 'active' : ''}
+                  onClick={() => setDensity(density)}
+                >
+                  <b>{t(densityLabels[density])}</b>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </>
 }
 
 function GatewaySettings({ section }: { section: string }) {
@@ -121,19 +234,40 @@ function StartupConfig({ hidden }: { hidden: boolean }) {
   const [running, setRunning] = useState<Entity | null>(null)
   const [reload, setReload] = useState(0)
   const action = useAction()
+  const reloadWaiter = useRef<((ok: boolean) => void) | null>(null)
   useEffect(() => {
     const controller = new AbortController()
+    let ok = false
     setError('')
     Promise.all([api('/system/startup-config', { signal: controller.signal }), api('/system/gateway-config', { signal: controller.signal })])
-      .then(([next, current]) => { setDocument(next); setYaml(next.yaml); setSecrets({}); setRunning(current); setSaved(false) })
+      .then(([next, current]) => { ok = true; setDocument(next); setYaml(next.yaml); setSecrets({}); setRunning(current); setSaved(false) })
       .catch(cause => { if (!controller.signal.aborted) setError(cause.message) })
-    return () => controller.abort()
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          const resolve = reloadWaiter.current
+          if (resolve) {
+            reloadWaiter.current = null
+            resolve(ok)
+          }
+        }
+      })
+    return () => {
+      controller.abort()
+      const resolve = reloadWaiter.current
+      if (resolve) {
+        reloadWaiter.current = null
+        resolve(true)
+      }
+    }
   }, [reload])
   return <section className="settings-section" hidden={hidden}><div className="card settings-section-body"><div className="panel-head"><h2 className="panel-title mono">gateway.yaml</h2>
     <div className="row-actions"><span className="tag">{t('重启生效')}</span>
       <button className="btn btn-sm" disabled={action.busy} onClick={() => {
         if (window.confirm(t('重新加载将丢弃尚未保存的启动配置，是否继续？'))) {
-          action.clearError(); setReload(value => value + 1)
+          action.clearError()
+          const wait = new Promise<boolean>(resolve => { reloadWaiter.current = resolve })
+          setReload(value => value + 1)
+          void manualRefresh(() => wait, 'read')
         }
       }}><RefreshCw size={13} />{t('重新加载')}</button></div></div>
     <div className="panel-body startup-editor"><ErrorBar error={error || action.error} />
@@ -234,7 +368,7 @@ function SystemMaintenance({ section }: { section: string }) {
         <p className="hint">{t('服务运行时可在此优雅重启；停止后需在源码目录执行启动命令。')}</p>
         {pending && <p className={`hint-bar${pending.required ? '' : ' success-text'}`}>{t(pending.required ? '检测到待重启的配置或源码变更' : '当前没有检测到需要重启的改动')}</p>}
         {status?.restart?.phase && status.restart.phase !== 'idle' && <p className="hint">{t('重启状态')} · {status.restart.phase}</p>}
-      </div><div className="panel-foot settings-actions"><button className="btn" disabled={action.busy || !!requestId || !data!.permissions.can_restart} onClick={() => { void action.run(load) }}><RefreshCw size={14} />{t('刷新状态')}</button>
+      </div><div className="panel-foot settings-actions"><button className="btn" disabled={action.busy || !!requestId || !data!.permissions.can_restart} onClick={() => { void manualRefresh(async () => Boolean(await action.run(load))) }}><RefreshCw size={14} />{t('刷新状态')}</button>
           <button className="btn btn-primary" disabled={action.busy || !!requestId || !data!.permissions.can_restart} onClick={() => {
             if (window.confirm(t('确认重启网关？将等待进行中的请求结束，然后加载已保存的配置。'))) void action.run(async () => {
               const result = await api('/system/restart', { method: 'POST', body: JSON.stringify({ force: false, reason: 'Web console requested a graceful restart' }) })

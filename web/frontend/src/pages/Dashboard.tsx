@@ -5,9 +5,14 @@ import { ChevronLeft, ChevronRight } from 'lucide-react'
 import { ActivityCalendar } from 'react-activity-calendar'
 import { api, useConsole } from '../console'
 import type { Entity } from '../console'
+import { CountUp } from '../components/MetricMotion'
+import { KemoIcon } from '../components/KemoIcon'
+import { SelectionPill } from '../components/SelectionPill'
 import { PageHeader } from '../components/UI'
 import { Empty, ErrorBar } from '../components/Form'
 import { getLanguage, t } from '../i18n'
+import { useAppearance } from '../store/appearance'
+import { manualRefresh } from '../utils/refreshFeedback'
 
 interface ActivityBucket {
   date: string; future: boolean; calls: number; success_rate: number | null
@@ -32,7 +37,11 @@ function bucketTooltip(bucket: ActivityBucket, target: Element) {
     top: above ? rect.top - 10 : rect.bottom + 10, above }
 }
 
-function RequestActivity({ refresh }: { refresh: ActivityRefresh | null }) {
+function RequestActivity({ refresh, onManualSettled }: {
+  refresh: ActivityRefresh | null
+  onManualSettled?: (manualId: number, ok: boolean) => void
+}) {
+  const { theme } = useAppearance()
   const [granularity, setGranularity] = useState<'day' | 'hour'>('day')
   const [anchor, setAnchor] = useState('')
   const [result, setResult] = useState<{ query: string; data: Activity } | null>(null)
@@ -49,12 +58,18 @@ function RequestActivity({ refresh }: { refresh: ActivityRefresh | null }) {
     const controller = new AbortController()
     const force = manual !== lastManual.current
     lastManual.current = manual
+    let ok = false
     setError('')
     api<Activity>(`/diagnostics/activity?${query}${force ? '&refresh=true' : ''}`, { signal: controller.signal })
       .then(data => {
         if (controller.signal.aborted) return
+        ok = true
         setResult({ query, data }); setTooltip(null)
       }).catch(cause => { if (!controller.signal.aborted) setError(cause.message) })
+      .finally(() => {
+        if (!controller.signal.aborted) onManualSettled?.(manual, ok)
+        else if (force) onManualSettled?.(manual, true)
+      })
     return () => controller.abort()
   }, [query, ready, poll, manual])
   useEffect(() => {
@@ -125,7 +140,8 @@ function RequestActivity({ refresh }: { refresh: ActivityRefresh | null }) {
 
   return <section className="card activity-card" aria-labelledby="activity-title">
     <div className="panel-head activity-heading"><h2 className="panel-title" id="activity-title">{t('请求趋势')}</h2>
-      <div className="segmented" role="tablist" aria-label={t('趋势粒度')}>
+      <div className="segmented pill-host" role="tablist" aria-label={t('趋势粒度')}>
+        <SelectionPill value={granularity} elastic />
         {([['day', '按天'], ['hour', '按小时']] as const).map(([value, label]) =>
           <button key={value} role="tab" aria-selected={granularity === value} onClick={() => {
             if (granularity === value) return
@@ -148,7 +164,10 @@ function RequestActivity({ refresh }: { refresh: ActivityRefresh | null }) {
           {granularity === 'day' ? <ActivityCalendar data={buckets.map(bucket => ({
             date: bucket.date, count: bucket.calls, level: level(bucket),
           }))} weekStart={1} blockSize={22} blockMargin={5} blockRadius={4} fontSize={11}
-            colorScheme="light" theme={{ light: ['#edf0f1', '#c6edf5', '#87d9ed', '#42c2e1', '#08a7d3'] }}
+            colorScheme={theme} theme={{
+              light: ['#edf0f1', '#c6edf5', '#87d9ed', '#42c2e1', '#08a7d3'],
+              dark: ['#262522', '#173d4a', '#186279', '#148bad', '#24bce6'],
+            }}
             showWeekdayLabels showColorLegend={false} showTotalCount={false} labels={{ months, weekdays }}
             renderBlock={(block, day) => cloneElement(block, cellProps(byDate.get(day.date)!))} />
             : <svg className="activity-hour-chart" width="742" height="217" viewBox="0 0 742 217"
@@ -192,33 +211,67 @@ export default function Dashboard() {
   const [result, setResult] = useState<{ period: string; data: Entity } | null>(null)
   const [activityRefresh, setActivityRefresh] = useState<ActivityRefresh | null>(null)
   const [error, setError] = useState('')
+  const manualSeq = useRef(0)
+  const manualUsageOk = useRef(new Map<number, boolean>())
+  const manualWaiters = useRef(new Map<number, (ok: boolean) => void>())
+  const settleManual = (id: number, activityOk: boolean) => {
+    const resolve = manualWaiters.current.get(id)
+    if (!resolve) return
+    manualWaiters.current.delete(id)
+    const usageOk = manualUsageOk.current.get(id) ?? true
+    manualUsageOk.current.delete(id)
+    resolve(usageOk && activityOk)
+  }
   useEffect(() => {
     const controller = new AbortController()
+    let usageOk = false
     setError('')
     api<Entity>(`/diagnostics/usage?period=${period}`, { signal: controller.signal })
-      .then(data => { if (!controller.signal.aborted) setResult({ period, data }) })
+      .then(data => {
+        if (controller.signal.aborted) return
+        usageOk = true
+        setResult({ period, data })
+      })
       .catch(cause => { if (!controller.signal.aborted) setError(cause.message) })
       .finally(() => {
-        if (!controller.signal.aborted) setActivityRefresh(current =>
-          current?.poll === dashboardPoll && current.manual === manual ? current : { poll: dashboardPoll, manual })
+        if (!controller.signal.aborted) {
+          if (manualWaiters.current.has(manual)) manualUsageOk.current.set(manual, usageOk)
+          setActivityRefresh(current =>
+            current?.poll === dashboardPoll && current.manual === manual ? current : { poll: dashboardPoll, manual })
+        }
       })
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      const resolve = manualWaiters.current.get(manual)
+      if (resolve && !manualUsageOk.current.has(manual)) {
+        manualWaiters.current.delete(manual)
+        resolve(true)
+      }
+    }
   }, [period, manual, dashboardPoll])
   const overview = result?.period === period ? result.data : null
   const metrics = overview?.summary
   return <div className="page"><PageHeader title="总览"
-    actions={<><button className="btn" onClick={() => setManual(count => count + 1)}>{t('刷新')}</button><button className="btn btn-primary" onClick={() => navigate('/upstreams')}>{t('管理上游')}</button></>} />
+    actions={<><button className="btn" onClick={() => {
+      const next = manualSeq.current + 1
+      manualSeq.current = next
+      setManual(next)
+      void manualRefresh(() => new Promise<boolean>(resolve => {
+        manualWaiters.current.set(next, resolve)
+      }))
+    }}><KemoIcon name="refresh" size={14} />{t('刷新')}</button><button className="btn btn-primary" onClick={() => navigate('/upstreams')}>{t('管理上游')}</button></>} />
     <ErrorBar error={error} />
-    <div className="toolbar dashboard-range"><div className="segmented" role="tablist" aria-label={t('数据范围')}>
+    <div className="toolbar dashboard-range"><div className="segmented pill-host" role="tablist" aria-label={t('数据范围')}>
+      <SelectionPill value={period} elastic />
       {[['today', '当天'], ['24h', '24 小时'], ['7d', '7 天'], ['30d', '30 天'], ['all', '总数据']].map(([value, label]) =>
         <button key={value} role="tab" aria-selected={period === value} onClick={() => setPeriod(value)}>{t(label)}</button>)}
     </div>{overview && <span className="hint">{t('统计时区')} · {overview.timezone}</span>}</div>
-    <div className="stat-grid" aria-busy={!overview && !error}>{[
-      [t('请求次数'), number(metrics?.calls ?? null), metrics ? `${t('已完成')} ${number(metrics.finished)}` : '—'],
-      [t('Token 总量'), number(metrics?.total_tokens ?? null), t('仅汇总已知用量')],
-      [t('缓存命中率'), rate(metrics?.cache_hit_rate ?? null), t('按已知输入 Token 加权')],
-      [t('成功率'), rate(metrics?.success_rate ?? null), metrics ? `${t('成功')} ${number(metrics.successful)} / ${number(metrics.finished)}` : '—'],
-    ].map(([label, value, foot]) => <div className="stat-card" key={label}><div className="stat-label">{label}</div><div className="stat-value">{value}</div><div className="stat-foot">{foot}</div></div>)}</div>
-    <RequestActivity refresh={activityRefresh} />
+    <div className="stat-grid" aria-busy={!overview && !error}>{([
+      [t('请求次数'), metrics?.calls ?? null, number(metrics?.calls ?? null), metrics ? `${t('已完成')} ${number(metrics.finished)}` : '—'],
+      [t('Token 总量'), metrics?.total_tokens ?? null, number(metrics?.total_tokens ?? null), t('仅汇总已知用量')],
+      [t('缓存命中率'), metrics?.cache_hit_rate == null ? null : metrics.cache_hit_rate * 100, rate(metrics?.cache_hit_rate ?? null), t('按已知输入 Token 加权')],
+      [t('成功率'), metrics?.success_rate == null ? null : metrics.success_rate * 100, rate(metrics?.success_rate ?? null), metrics ? `${t('成功')} ${number(metrics.successful)} / ${number(metrics.finished)}` : '—'],
+    ] as const).map(([label, raw, formatted, foot]) => <div className="stat-card" key={label}><div className="stat-label">{label}</div><div className="stat-value"><CountUp value={raw} label={formatted} /></div><div className="stat-foot">{foot}</div></div>)}</div>
+    <RequestActivity refresh={activityRefresh} onManualSettled={settleManual} />
   </div>
 }

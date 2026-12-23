@@ -1,11 +1,12 @@
 import { useState } from 'react'
-import { Copy, Trash2 } from 'lucide-react'
 import { api, useAction, useConsole } from '../console'
 import type { Entity } from '../console'
+import { KemoIcon } from '../components/KemoIcon'
+import { SelectionPill } from '../components/SelectionPill'
 import { Modal, PageHeader, Toggle, useToast } from '../components/UI'
 import { Select } from '../components/Select'
 import { Empty, ErrorBar, Field } from '../components/Form'
-import { t } from '../i18n'
+import { getLanguage, t } from '../i18n'
 
 const byName = (a: string, b: string) => a.localeCompare(b, 'zh-Hans-CN', { numeric: true })
 
@@ -22,20 +23,36 @@ export default function Keys() {
     actions={<button className="btn btn-primary" onClick={() => { setRevision(data!.key_revision); setDraft({ name: '', note: '', allowed_models: null,
       allowed_ops: ['llm', 'embedding', 'rerank'], rpm: 0, tpm: 0, budget: null, currency: 'USD', enabled: true }) }}>{t('创建密钥')}</button>} />
     <ErrorBar error={action.error} />
-    <div className="card table-scroll"><table className="model-table"><thead><tr>{['名称', '密钥', '允许模型', '额度', '状态', '操作'].map(l => <th key={l}>{t(l)}</th>)}</tr></thead><tbody>
-      {keys.map(k => <tr key={k.id}><td>{k.name || k.id}<div className="muted small">{k.created_at}</div></td><td><div className="row-actions">
-        <span className="mono">{k.preview}</span><button className="icon-btn" disabled={action.busy || !k.can_copy}
-          title={t(k.can_copy ? '复制密钥' : '历史密钥仅有哈希，无法还原')} aria-label={`${t('复制密钥')} ${k.name || k.id}`}
-          onClick={() => { void action.run(async () => {
-            const result = await api(`/keys/${k.id}/reveal`, { method: 'POST', body: JSON.stringify({ expected_revision: data!.key_revision, value: {} }) })
-            await navigator.clipboard.writeText(result.token); toast(t('已复制'))
-          }) }}><Copy size={14} /></button>
-        <button className="icon-btn danger-text" disabled={action.busy} title={t('删除密钥')} aria-label={`${t('删除密钥')} ${k.name || k.id}`}
-          onClick={() => { if (window.confirm(t('确认删除此密钥？删除后立即停止接受新的调用。'))) void action.run(() => mutate(`/keys/${k.id}`, 'DELETE', {}, true)) }}><Trash2 size={14} /></button>
-        </div>{!k.can_copy && <span className="small muted">{t('历史密钥仅有哈希，无法还原')}</span>}</td><td>{k.allowed_models === null ? t('全部模型') : k.allowed_models.join(', ') || t('无')}</td>
-        <td>{k.rpm || '∞'} RPM · {k.tpm || '∞'} TPM<div className="small muted">{k.budget === null ? t('无预算上限') : `${k.budget} ${k.currency}`}</div></td>
-        <td><Toggle checked={k.enabled} disabled={action.busy} label={t('启用')} onChange={value => { void action.run(() => mutate(`/keys/${k.id}`, 'PATCH', { enabled: value }, true)) }} /></td>
-        <td><button className="btn btn-sm" onClick={() => { setDraft(k); setRevision(data!.key_revision) }}>{t('编辑')}</button></td></tr>)}
+    <div className="card table-scroll"><table className="model-table keys-table"><thead><tr>{['名称', '密钥', '允许模型', '额度', '状态', '操作'].map(l => <th key={l}>{t(l)}</th>)}</tr></thead><tbody>
+      {keys.map(k => {
+        const name = k.name || k.id
+        const models = k.allowed_models === null ? t('全部模型') : k.allowed_models.join(', ') || t('无')
+        const quota = `${k.rpm || '∞'} RPM · ${k.tpm || '∞'} TPM`
+        const budget = k.budget === null ? t('无预算上限') : `${k.budget} ${k.currency}`
+        return <tr key={k.id}>
+          <td className="key-name">
+            <div className="cell-ellipsis" title={name}>{name}</div>
+            <div className="cell-ellipsis muted small" title={k.created_at}>{new Date(k.created_at).toLocaleString(getLanguage(), { dateStyle: 'short', timeStyle: 'short' })}</div>
+          </td>
+          <td><div className="row-actions">
+            <span className="mono">{k.preview}</span><button className="icon-btn" disabled={action.busy || !k.can_copy}
+              title={t(k.can_copy ? '复制密钥' : '历史密钥仅有哈希，无法还原')} aria-label={`${t('复制密钥')} ${name}`}
+              onClick={() => { void action.run(async () => {
+                const result = await api(`/keys/${k.id}/reveal`, { method: 'POST', body: JSON.stringify({ expected_revision: data!.key_revision, value: {} }) })
+                await navigator.clipboard.writeText(result.token); toast(t('已复制'))
+              }) }}><KemoIcon name="copy" size={14} /></button>
+            <button className="icon-btn danger-text" disabled={action.busy} title={t('删除密钥')} aria-label={`${t('删除密钥')} ${name}`}
+              onClick={() => { if (window.confirm(t('确认删除此密钥？删除后立即停止接受新的调用。'))) void action.run(() => mutate(`/keys/${k.id}`, 'DELETE', {}, true)) }}><KemoIcon name="trash" size={14} /></button>
+          </div>{!k.can_copy && <div className="cell-ellipsis small muted" title={t('历史密钥仅有哈希，无法还原')}>{t('历史密钥仅有哈希，无法还原')}</div>}</td>
+          <td className="cell-ellipsis" title={models}>{models}</td>
+          <td className="key-quota">
+            <div className="cell-ellipsis" title={quota}>{quota}</div>
+            <div className="cell-ellipsis small muted" title={budget}>{budget}</div>
+          </td>
+          <td><Toggle checked={k.enabled} disabled={action.busy} label={t('启用')} onChange={value => { void action.run(() => mutate(`/keys/${k.id}`, 'PATCH', { enabled: value }, true)) }} /></td>
+          <td><button className="btn btn-sm" onClick={() => { setDraft(k); setRevision(data!.key_revision) }}>{t('编辑')}</button></td>
+        </tr>
+      })}
     </tbody></table>{!keys.length && <Empty text="暂无下游密钥" />}</div>
     <Modal open={!!draft} onClose={() => setDraft(null)} title={draft?.id ? '编辑密钥' : '创建密钥'} width={760}>
       {draft && <><ErrorBar error={action.error} /><div className="form-grid two">
@@ -84,7 +101,7 @@ function ModelScopePicker({ value, onChange }: { value: string[]; onChange: (val
   const active = groups.find(group => group.id === provider) || groups[0]
   const models = active?.models.filter(id => id.toLowerCase().includes(query.toLowerCase())) || []
   return <div className="key-model-picker">
-    <div className="key-model-providers" role="tablist" aria-label={t('提供商')}>{groups.map(group =>
+    <div className="key-model-providers pill-host" role="tablist" aria-label={t('提供商')}><SelectionPill value={active?.id ?? ''} elastic />{groups.map(group =>
       <button key={group.id} type="button" role="tab" aria-selected={group.id === active?.id}
         className={`key-model-provider${group.id === active?.id ? ' active' : ''}`} onClick={() => { setProvider(group.id); setQuery('') }}>
         <span>{group.name}</span><span className="tag">{group.models.filter(id => value.includes(id)).length}/{group.models.length}</span>

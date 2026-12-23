@@ -28,9 +28,16 @@ function Shell() {
     const onResize = () => {
       if (window.innerWidth > 960) setMobileOpen(false)
     }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && mobileOpen) setMobileOpen(false)
+    }
     window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
-  }, [])
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('resize', onResize)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [mobileOpen])
 
   const toggleSidebar = () => {
     if (window.innerWidth <= 960) {
@@ -43,7 +50,16 @@ function Shell() {
   if (error instanceof ApiError && error.status === 401) return <Login />
   if (!data) return <div className="empty"><p>{error?.message || t('正在加载')}</p><button className="btn" onClick={() => { void refresh().catch(() => {}) }}>{t('重试')}</button></div>
   return (
-    <div className={`app${compact ? ' compact' : ''}`}>
+    <div className={`app${compact ? ' compact' : ''}${mobileOpen ? ' mobile-sidebar-open' : ''}`}>
+      {mobileOpen && (
+        <button
+          type="button"
+          tabIndex={-1}
+          className="mobile-nav-backdrop"
+          aria-label={t('关闭导航遮罩')}
+          onClick={() => setMobileOpen(false)}
+        />
+      )}
       <Sidebar
         compact={compact}
         onToggle={toggleSidebar}

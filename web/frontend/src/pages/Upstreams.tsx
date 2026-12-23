@@ -3,6 +3,7 @@ import { useState } from 'react'
 import { ArrowDown, ArrowUp, ChevronRight, KeyRound, Layers, Link, LoaderCircle, Pencil, Plus, Radar, Save, Search, Settings2, Trash2 } from 'lucide-react'
 import { api, ApiError, useAction, useConsole } from '../console'
 import type { Entity } from '../console'
+import { SelectionPill } from '../components/SelectionPill'
 import { Modal, PageHeader, Toggle, VerifyBadge } from '../components/UI'
 import { Empty, ErrorBar, Field } from '../components/Form'
 import { ModelEditor } from '../components/ModelEditor'
@@ -37,7 +38,8 @@ export default function Upstreams() {
       <aside className="provider-sidebar">
         <div className="provider-sidebar-head"><span>{t('提供商')}</span><span className="tag">{data!.upstreams.length}</span></div>
         <div className="provider-search"><Search size={15} /><input className="input" placeholder={t('搜索名称、ID、地址或模型')} aria-label={t('搜索提供商')} value={query} onChange={e => setQuery(e.target.value)} /></div>
-        <nav className="provider-list" aria-label={t('提供商')}>
+        <nav className="provider-list pill-host" aria-label={t('提供商')}>
+          <SelectionPill value={active?.id ?? ''} elastic />
           {visible.map(u => <button key={u.id} className={`provider-item${u.id === active?.id ? ' selected' : ''}`}
             aria-current={u.id === active?.id ? 'true' : undefined} onClick={() => setSelected(u.id)}>
             <span className="up-logo">{u.name.slice(0, 2).toUpperCase()}</span>
@@ -185,7 +187,8 @@ function UpstreamEditor({ upstream, onSave, onClose }: {
         <div className="up-main"><h2>{upstream.name}</h2><span className="up-sub">{selectedAdapter?.name || adapter} · {upstream.id}</span></div>
         <span className="provider-status"><span className={`dot ${upstream.enabled ? 'dot-green' : 'dot-gray'}`} />{t(upstream.enabled ? '已启用' : '已停用')}</span>
       </header>
-      <div className="provider-tabs" role="tablist" aria-label={t('提供商面板')}>
+      <div className="provider-tabs pill-host" role="tablist" aria-label={t('提供商面板')}>
+        <SelectionPill value={tab} elastic />
         {tabs.map(({ id, label, icon: Icon }) => <button key={id} id={`tab-${upstream.id}-${id}`} className={`provider-tab${tab === id ? ' active' : ''}`} role="tab"
           aria-selected={tab === id} aria-controls={`panel-${upstream.id}`} onClick={() => setTab(id)}><Icon size={15} />{t(label)}
           {id === 'models' && <span className="tag">{deployments.length}</span>}</button>)}

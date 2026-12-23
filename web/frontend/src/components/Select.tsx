@@ -1,7 +1,8 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties, KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { Check, ChevronDown } from 'lucide-react'
+import { ChevronDown } from 'lucide-react'
+import { useTransitionPresence } from '../hooks/useTransitionPresence'
 
 export type SelectOption = { value: string; label: string; description?: string; disabled?: boolean }
 
@@ -13,18 +14,32 @@ export function Select({ value, options, onChange, disabled, id: suppliedId, cla
   const id = suppliedId || generatedId
   const [open, setOpen] = useState(false)
   const [active, setActive] = useState(0)
+  const [picked, setPicked] = useState(false)
+  const [edge, setEdge] = useState<'top-left' | 'bottom-left'>('top-left')
   const [position, setPosition] = useState<CSSProperties>({})
   const trigger = useRef<HTMLButtonElement>(null)
   const menu = useRef<HTMLDivElement>(null)
   const search = useRef({ text: '', at: 0 })
+  const present = useTransitionPresence(open, menu, ['opacity', 'transform'])
   const selected = options.findIndex(option => option.value === value)
-  const close = () => setOpen(false)
-  const show = () => { setActive(Math.max(0, selected)); setOpen(true) }
+
+  const close = (committed = false) => {
+    setPicked(committed)
+    setOpen(false)
+  }
+  const show = () => {
+    setPicked(false)
+    setActive(Math.max(0, selected))
+    setOpen(true)
+  }
   const choose = (index: number) => {
     const option = options[index]
     if (!option || option.disabled) return
-    onChange(option.value); close(); trigger.current?.focus()
+    onChange(option.value)
+    close(true)
+    trigger.current?.focus({ preventScroll: true })
   }
+
   useLayoutEffect(() => {
     if (!open) return
     const place = () => {
@@ -32,11 +47,13 @@ export function Select({ value, options, onChange, disabled, id: suppliedId, cla
       const below = window.innerHeight - rect.bottom - 12
       const above = rect.top - 12
       const upwards = below < 220 && above > below
+      setEdge(upwards ? 'bottom-left' : 'top-left')
       setPosition({
-        position: 'fixed', left: Math.max(8, Math.min(rect.left, window.innerWidth - Math.max(rect.width, 180) - 8)),
+        position: 'fixed',
+        left: Math.max(8, Math.min(rect.left, window.innerWidth - Math.max(rect.width, 180) - 8)),
         width: Math.min(Math.max(rect.width, 180), window.innerWidth - 16),
         maxHeight: Math.min(340, upwards ? above : below),
-        ...(upwards ? { bottom: window.innerHeight - rect.top + 6 } : { top: rect.bottom + 6 }),
+        ...(upwards ? { bottom: window.innerHeight - rect.top + 6, top: 'auto' } : { top: rect.bottom + 6, bottom: 'auto' }),
       })
     }
     place()
@@ -52,10 +69,12 @@ export function Select({ value, options, onChange, disabled, id: suppliedId, cla
       window.removeEventListener('scroll', place, true)
     }
   }, [open])
+
   useEffect(() => {
     if (open) menu.current?.querySelector<HTMLElement>(`[data-index="${active}"]`)?.scrollIntoView({ block: 'nearest' })
   }, [open, active])
   useEffect(() => { if (disabled) close() }, [disabled])
+
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     if (event.key === 'Escape' && open) {
       event.preventDefault(); event.stopPropagation(); close(); return
@@ -78,24 +97,64 @@ export function Select({ value, options, onChange, disabled, id: suppliedId, cla
       if (index >= 0) { setActive(index); setOpen(true) }
     }
   }
+
   return <>
-    <button ref={trigger} id={id} type="button" className={`select theme-select ${className}`} role="combobox"
-      aria-label={label} aria-expanded={open} aria-haspopup="listbox" aria-controls={`${id}-menu`}
-      aria-activedescendant={open ? `${id}-option-${active}` : undefined} disabled={disabled}
-      onClick={() => open ? close() : show()} onKeyDown={onKeyDown}>
-      <span>{options[selected]?.label || value || '—'}</span><ChevronDown size={14} />
+    <button
+      ref={trigger}
+      id={id}
+      type="button"
+      className={`select theme-select ${className}`}
+      role="combobox"
+      aria-label={label}
+      aria-expanded={open}
+      aria-haspopup="listbox"
+      aria-controls={present ? `${id}-menu` : undefined}
+      aria-activedescendant={open ? `${id}-option-${active}` : undefined}
+      data-picked={picked || undefined}
+      disabled={disabled}
+      onClick={() => open ? close() : show()}
+      onKeyDown={onKeyDown}
+    >
+      <span key={value} className="select-value">{options[selected]?.label || value || '—'}</span>
+      <ChevronDown size={14} className="select-arrow" />
     </button>
-    {open && createPortal(<div ref={menu} id={`${id}-menu`} role="listbox" aria-labelledby={id}
-      className="select-menu" style={position}>
-      {options.map((option, index) => <div key={option.value} id={`${id}-option-${index}`} data-index={index}
-        role="option" aria-selected={option.value === value} aria-disabled={option.disabled || undefined}
-        className={`select-option${index === active ? ' active' : ''}${option.value === value ? ' selected' : ''}`}
-        onMouseDown={event => event.preventDefault()} onMouseMove={() => { if (!option.disabled) setActive(index) }}
-        onClick={() => choose(index)}>
-        <span><span className="select-option-label">{option.label}</span>
-          {option.description && <span className="select-option-description">{option.description}</span>}</span>
-        {option.value === value && <Check size={16} />}
-      </div>)}
-    </div>, document.fullscreenElement || document.body)}
+    {present && createPortal(
+      <div
+        ref={menu}
+        id={`${id}-menu`}
+        role="listbox"
+        aria-labelledby={id}
+        data-popover={edge}
+        data-picked={picked || undefined}
+        inert={!open}
+        aria-hidden={!open}
+        className="select-menu"
+        style={position}
+      >
+        {options.map((option, index) => (
+          <div
+            key={option.value}
+            id={`${id}-option-${index}`}
+            data-index={index}
+            role="option"
+            aria-selected={option.value === value}
+            aria-disabled={option.disabled || undefined}
+            className={`select-option${index === active ? ' active' : ''}${option.value === value ? ' selected' : ''}`}
+            onMouseDown={event => event.preventDefault()}
+            onMouseMove={() => { if (!option.disabled) setActive(index) }}
+            onClick={() => choose(index)}
+          >
+            <span>
+              <span className="select-option-label">{option.label}</span>
+              {option.description && <span className="select-option-description">{option.description}</span>}
+            </span>
+            <svg className="select-check" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="m5 12.5 4.5 4.5L19 7.5" />
+            </svg>
+          </div>
+        ))}
+      </div>,
+      document.fullscreenElement || document.body,
+    )}
   </>
 }

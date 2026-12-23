@@ -1,0 +1,230 @@
+/* ============================================================================
+   kemo-gateway · design tokens
+   浅色（高级白）为默认，[data-theme="dark"]（高级黑）覆盖。
+   设计语言对齐 kemo-agent：中性无彩底座、低对比大扩散阴影、深色补偿线宽与描边分层。
+   ========================================================================= */
+
+:root, [data-theme="light"] {
+  color-scheme: light;
+
+  --bg-app: #ffffff;
+  --bg-surface: #ffffff;
+  --bg-raised: #ffffff;
+  --bg-sunken: #eef1f4;
+  --bg-sidebar: #ffffff;
+  --sidebar-active: #f0f2f9;
+  --bg-inset: #f5f6f9;
+  --canvas-start: #eef0f9;
+  --canvas-end: #f6f8f6;
+  --meter-start: #4879e7;
+  --meter-end: #a164d6;
+
+  --bg-hover: rgba(0, 0, 0, 0.045);
+  --bg-active: rgba(0, 0, 0, 0.075);
+  --bg-selected: rgba(0, 0, 0, 0.06);
+  --bg-scrim: rgba(0, 0, 0, 0.42);
+
+  --border-subtle: rgba(0, 0, 0, 0.08);
+  --border: rgba(0, 0, 0, 0.14);
+  --border-strong: rgba(0, 0, 0, 0.22);
+
+  --text-primary: #181d25;
+  --text-secondary: #45505f;
+  --text-tertiary: #576374;
+  --text-faint: #5d6876;
+  --text-inverse: #ffffff;
+
+  --accent: #22252b;
+  --accent-hover: #191919;
+  --accent-active: #0a0a0a;
+  --accent-soft: rgba(38, 38, 38, 0.08);
+  --accent-soft-strong: rgba(38, 38, 38, 0.16);
+  --accent-text: #262626;
+  --accent-contrast: #ffffff;
+
+  --success: #116940;
+  --success-soft: color-mix(in srgb, var(--success) 10%, transparent);
+  --warning: #875007;
+  --warning-soft: color-mix(in srgb, var(--warning) 10%, transparent);
+  --danger: #ab302e;
+  --danger-soft: color-mix(in srgb, var(--danger) 10%, transparent);
+  --info: #2256ae;
+  --info-soft: color-mix(in srgb, var(--info) 10%, transparent);
+  --violet: #6b4fa8;
+  --violet-soft: color-mix(in srgb, var(--violet) 11%, transparent);
+
+  --heat-0: #edf0f1;
+  --heat-1: #c6edf5;
+  --heat-2: #87d9ed;
+  --heat-3: #42c2e1;
+  --heat-4: #08a7d3;
+  --heat-ring: #1488ad;
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.06), 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-md: 0 4px 14px rgba(0, 0, 0, 0.08), 0 1px 3px rgba(0, 0, 0, 0.05);
+  --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.06);
+  --shadow-xl: 0 24px 64px rgba(0, 0, 0, 0.18), 0 4px 12px rgba(0, 0, 0, 0.08);
+}
+
+:root, [data-theme] {
+  --canvas: linear-gradient(155deg, var(--canvas-start), var(--canvas-end) 85%);
+}
+
+:root {
+  --ring: 0 0 0 1px var(--accent-soft-strong), 0 0 0 4px var(--accent-soft), inset 0 0 0 1px var(--accent-soft-strong);
+
+  --r-xs: 5px;
+  --r-sm: 8px;
+  --r-md: 11px;
+  --r-lg: 14px;
+  --r-xl: 18px;
+  --r-2xl: 24px;
+  --r-full: 999px;
+
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 20px;
+  --s-6: 24px;
+  --s-8: 32px;
+  --s-10: 40px;
+  --s-12: 48px;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC",
+    Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", "Cascadia Code", "Consolas",
+    "Liberation Mono", "Menlo", ui-monospace, monospace;
+
+  --t-2xs: calc(10.5rem / 14.5);
+  --t-xs: calc(11.5rem / 14.5);
+  --t-sm: calc(13rem / 14.5);
+  --t-base: calc(14rem / 14.5);
+  --t-md: calc(15rem / 14.5);
+  --t-lg: calc(17rem / 14.5);
+  --t-xl: calc(21rem / 14.5);
+  --t-2xl: calc(26rem / 14.5);
+
+  --wght-body: 400;
+  --wght-medium: 520;
+  --wght-strong: 600;
+  --wght-heading: 620;
+  --wght-label: 640;
+
+  --ease: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-pop: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --dur-fast: 110ms;
+  --dur: 180ms;
+  --dur-pop: 240ms;
+  --dur-slow: 320ms;
+  --dur-icon-spin: 850ms;
+
+  --icon-stroke: 1.75;
+  --icon-depth: 0.10;
+  --icon-depth-hover: 0.18;
+
+  --sidebar-w: 268px;
+  --rail-w: 56px;
+  --nav-h: 36px;
+  --list-pad: 12px;
+  --control-h: 34px;
+  --header-h: 58px;
+}
+
+/* =========================== 高级黑 =========================== */
+[data-theme="dark"] {
+  color-scheme: dark;
+  --wght-body: 440;
+  --wght-medium: 540;
+  --wght-strong: 620;
+  --wght-heading: 650;
+  --wght-label: 650;
+
+  --icon-stroke: 1.82;
+  --icon-depth: 0.16;
+  --icon-depth-hover: 0.28;
+
+  --bg-app: #191816;
+  --bg-surface: #201f1d;
+  --bg-raised: #262523;
+  --bg-sunken: #141312;
+  --bg-sidebar: var(--bg-sunken);
+  --sidebar-active: #292726;
+  --bg-inset: #2b2927;
+  --canvas-start: #191816;
+  --canvas-end: #201e1b;
+  --meter-start: #e9e7e3;
+  --meter-end: #b3ada6;
+
+  --bg-hover: rgba(250, 249, 247, 0.055);
+  --bg-active: rgba(250, 249, 247, 0.09);
+  --bg-selected: rgba(250, 249, 247, 0.08);
+  --bg-scrim: rgba(0, 0, 0, 0.62);
+
+  --border-subtle: rgba(255, 255, 255, 0.1);
+  --border: rgba(255, 255, 255, 0.18);
+  --border-strong: rgba(255, 255, 255, 0.28);
+
+  --text-primary: #e9e7e3;
+  --text-secondary: #c2bdb6;
+  --text-tertiary: #a6a099;
+  --text-faint: #8e8882;
+  --text-inverse: #1a1917;
+
+  --accent: #f0f0f0;
+  --accent-hover: #f9f9f9;
+  --accent-active: #ffffff;
+  --accent-soft: rgba(240, 240, 240, 0.11);
+  --accent-soft-strong: rgba(240, 240, 240, 0.19);
+  --accent-text: #f0f0f0;
+  --accent-contrast: #191919;
+
+  --success: #61c490;
+  --success-soft: rgba(97, 196, 144, 0.14);
+  --warning: #e0a94f;
+  --warning-soft: rgba(224, 169, 79, 0.14);
+  --danger: #eb726c;
+  --danger-soft: rgba(235, 114, 108, 0.14);
+  --info: #78aee8;
+  --info-soft: rgba(120, 174, 232, 0.14);
+  --violet: #b198ec;
+  --violet-soft: rgba(177, 152, 236, 0.15);
+
+  --heat-0: #262522;
+  --heat-1: #173d4a;
+  --heat-2: #186279;
+  --heat-3: #148bad;
+  --heat-4: #24bce6;
+  --heat-ring: #4cd0f3;
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.4), 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 4px 14px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.3);
+  --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.35);
+  --shadow-xl: 0 24px 64px rgba(0, 0, 0, 0.65), 0 4px 12px rgba(0, 0, 0, 0.4);
+}
+
+/* 字体大小档位 */
+html { font-size: 14.5px; }
+html[data-fontsize="compact"] { font-size: 14px; }
+html[data-fontsize="default"] { font-size: 14.5px; }
+html[data-fontsize="large"] { font-size: 16px; }
+
+/* 界面密度档位 */
+[data-density="compact"], [data-density="dense"] {
+  --s-5: 16px;
+  --s-6: 20px;
+  --nav-h: 32px;
+  --list-pad: 9px;
+  --control-h: 30px;
+}
+[data-density="dense"] {
+  --s-5: 12px;
+  --s-6: 16px;
+  --nav-h: 28px;
+  --list-pad: 6px;
+  --control-h: 28px;
+}

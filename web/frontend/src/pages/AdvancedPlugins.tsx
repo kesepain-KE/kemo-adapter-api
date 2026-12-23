@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { ArrowUpRight, Download, Expand, Maximize2, Minimize2, Package, Plus, RefreshCw, Search, Shield, Upload } from 'lucide-react'
+import { ArrowUpRight, Download, Expand, Maximize2, Minimize2, Package, Plus, Search, Shield, Upload } from 'lucide-react'
 import { api, useAction, useConsole } from '../console'
 import type { Entity } from '../console'
 import { Empty, ErrorBar, Field } from '../components/Form'
+import { KemoIcon } from '../components/KemoIcon'
+import { SelectionPill } from '../components/SelectionPill'
 import { Modal, PageHeader } from '../components/UI'
 import { Select } from '../components/Select'
 import { PluginField, PluginFrame } from '../components/PluginConsole'
 import { t } from '../i18n'
+import { manualRefresh } from '../utils/refreshFeedback'
 
 const byName = (a: string, b: string) => a.localeCompare(b, 'zh-Hans-CN', { numeric: true })
 
@@ -79,7 +82,7 @@ export default function AdvancedPlugins() {
   return <div className={`page advanced-plugins-page${expanded ? ' expanded' : ''}`}>
     <PageHeader title="高级插件" desc="接入独立的模型与账号来源，通过统一 Kemo 协议调用。"
       actions={<>
-        <button className="btn" disabled={action.busy} onClick={() => { void action.run(changed) }}><RefreshCw size={14} />{t('刷新')}</button>
+        <button className="btn" disabled={action.busy} onClick={() => { void manualRefresh(async () => Boolean(await action.run(changed))) }}><KemoIcon name="refresh" size={14} />{t('刷新')}</button>
         <button className="btn" disabled={!canManage} onClick={() => { setSources(inventory?.sources || []); setSourcesOpen(true) }}>{t('插件源')}</button>
         <button className="btn btn-primary" disabled={!canManage || action.busy} onClick={() => input.current?.click()}><Plus size={14} />{t('导入插件')}</button>
       </>} />
@@ -89,7 +92,8 @@ export default function AdvancedPlugins() {
       event.target.value = ''
     }} />
     <ErrorBar error={action.error} />
-    <div className="page-tabs" role="tablist" aria-label={t('高级插件')}>
+    <div className="page-tabs pill-host" role="tablist" aria-label={t('高级插件')}>
+      <SelectionPill value={tab} elastic />
       {[['installed', '已安装'], ['market', '插件市场'], ['updates', '可更新'], ['diagnostics', '诊断记录']].map(([value, label]) =>
         <button key={value} role="tab" aria-selected={tab === value} onClick={() => select('view', value)}>
           {t(label)}{value === 'installed' && <span className="tag plugin-tab-count">{inventory?.plugins.length ?? 0}</span>}
@@ -128,7 +132,8 @@ export default function AdvancedPlugins() {
     </> : <div ref={workspace} className={`plugins-workbench${fullscreen ? ' fullscreen' : ''}`}>
       <aside className="plugin-sidebar">
         <div className="provider-sidebar-head"><span>{t('插件库存')}</span><span className="tag">{items.length}</span></div>
-        <nav className="plugin-list card" aria-label={t('已安装插件')}>
+        <nav className="plugin-list card pill-host" aria-label={t('已安装插件')}>
+          <SelectionPill value={selected?.id ?? ''} elastic />
           {items.map(item => <button key={item.id} className={`plugin-list-item${selected?.id === item.id ? ' selected' : ''}`}
             onClick={() => select('plugin', item.id)} aria-current={selected?.id === item.id ? 'page' : undefined}>
             <span className="plugin-list-icon"><Package size={18} /></span><span className="plugin-list-copy">
@@ -251,7 +256,7 @@ function PluginDetail({ plugin, revision, canManage, diagnosticsOnly, onChanged,
   const groupedFields = new Set<string>((config?.panel?.containers || []).filter((container: Entity) => container.kind === 'config')
     .flatMap((container: Entity) => (container.fields || []).map((field: Entity) => field.key)))
   return <>
-    <div className="plugin-detail-tabs" role="tablist">{tabs.map(([value, label]) => <button key={value} role="tab" aria-selected={value === tab} onClick={() => setTab(value)}>{t(label)}</button>)}</div>
+    <div className="plugin-detail-tabs pill-host" role="tablist"><SelectionPill value={tab} elastic selector="button[aria-selected='true']" />{tabs.map(([value, label]) => <button key={value} role="tab" aria-selected={value === tab} onClick={() => setTab(value)}>{t(label)}</button>)}</div>
     <ErrorBar error={action.error} />
     {pages.map(item => <div key={item.id} hidden={tab !== 'page:' + item.id} className="plugin-custom-page">
       <PluginFrame plugin={plugin} entry={item.entry} revision={revision} canManage={canManage} onChanged={onChanged} />
@@ -305,7 +310,7 @@ function PluginDetail({ plugin, revision, canManage, diagnosticsOnly, onChanged,
         {result && <pre className="config-preview plugin-action-result">{JSON.stringify(result, null, 2)}</pre>}
         <div className="editor-actions"><button className="btn btn-primary" type="submit" disabled={!canManage || action.busy || !fields.length}>{t('保存配置')}</button></div>
       </form>}
-      {tab === 'diagnostics' && <><div className="row-actions"><button className="btn" disabled={action.busy} onClick={() => { void action.run(async () => setDiagnostics(await api(base + '/diagnostics'))) }}>{t('刷新诊断')}</button></div>
+      {tab === 'diagnostics' && <><div className="row-actions"><button className="btn" disabled={action.busy} onClick={() => { void manualRefresh(async () => Boolean(await action.run(async () => setDiagnostics(await api(base + '/diagnostics'))))) }}>{t('刷新诊断')}</button></div>
         <p className="hint">{t('诊断不会自动发起模型调用。无法查询的额度和用量显示 unavailable。')}</p>
         <pre className="config-preview plugin-diagnostics">{JSON.stringify(diagnostics, null, 2)}</pre></>}
     </div>}

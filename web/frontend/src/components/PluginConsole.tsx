@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { RotateCw } from 'lucide-react'
 import { api } from '../console'
 import type { Entity } from '../console'
+import { useAppearance } from '../store/appearance'
 import { ErrorBar, Field } from './Form'
 import { Select } from './Select'
 import { t, getLanguage } from '../i18n'
@@ -33,12 +34,13 @@ export function PluginField({ name, schema, value, onChange, disabled, secretSet
 export function PluginFrame({ plugin, entry, revision, canManage, onChanged }: {
   plugin: Entity; entry: string; revision: string; canManage: boolean; onChanged: () => Promise<void>
 }) {
+  const { theme } = useAppearance()
   const iframe = useRef<HTMLIFrameElement>(null)
   const channel = useRef<MessageChannel | null>(null)
   const frameNonce = useRef('')
   const timer = useRef<number | undefined>(undefined)
-  const current = useRef({ revision, canManage, onChanged })
-  current.current = { revision, canManage, onChanged }
+  const current = useRef({ revision, canManage, onChanged, theme })
+  current.current = { revision, canManage, onChanged, theme }
   const [error, setError] = useState('')
   const [source, setSource] = useState('')
   const [height, setHeight] = useState(530)
@@ -54,8 +56,8 @@ export function PluginFrame({ plugin, entry, revision, canManage, onChanged }: {
   }, [base, plugin.sha256, entry, attempt])
   useEffect(() => () => { channel.current?.port1.close(); channel.current?.port2.close(); window.clearTimeout(timer.current) }, [])
   useEffect(() => {
-    channel.current?.port1.postMessage({ type: 'plugin-context-changed', nonce: frameNonce.current, status: plugin.status, revision })
-  }, [plugin.status, revision])
+    channel.current?.port1.postMessage({ type: 'plugin-context-changed', nonce: frameNonce.current, status: plugin.status, revision, theme })
+  }, [plugin.status, revision, theme])
   const connect = () => {
     channel.current?.port1.close(); channel.current?.port2.close()
     window.clearTimeout(timer.current); setError('')
@@ -81,7 +83,7 @@ export function PluginFrame({ plugin, entry, revision, canManage, onChanged }: {
         switch (value.method) {
           case 'plugin.getContext':
             result = { plugin_id: plugin.id, version: plugin.version, language: getLanguage(),
-              theme: matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light', pages: plugin.ui.pages, status: plugin.status }
+              theme: current.current.theme, pages: plugin.ui.pages, status: plugin.status }
             break
           case 'plugin.config.read': result = await api(base + '/config'); break
           case 'plugin.config.update': await mutation('/config', params, 'PATCH'); result = await api(base + '/config'); break

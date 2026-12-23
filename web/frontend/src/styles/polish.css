@@ -1,0 +1,165 @@
+/* ============================================================================
+   polish · 界面质感打磨层（对齐 kemo-agent 悬浮玻璃、深色内描边与圆形主题揭示）
+   ========================================================================= */
+
+:root {
+  --polish-float-surface: color-mix(in srgb, var(--bg-raised) 92%, transparent);
+}
+
+.select-menu,
+.datetime-popover,
+.activity-tooltip {
+  background: var(--polish-float-surface);
+  border-color: color-mix(in srgb, var(--border-strong) 62%, transparent);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  backdrop-filter: blur(20px) saturate(150%);
+  box-shadow:
+    0 24px 64px rgba(0, 0, 0, 0.16),
+    0 4px 12px rgba(0, 0, 0, 0.07),
+    inset 0 1px 0 color-mix(in srgb, var(--bg-surface) 72%, transparent);
+}
+
+/* 顶部缩放弹层内嵌分段滑块与文字标签，采用纯色面板避免底层高对比按钮透字糊底。 */
+.topbar-popover {
+  background: var(--bg-raised);
+  border-color: color-mix(in srgb, var(--border-strong) 62%, transparent);
+  box-shadow:
+    0 24px 64px rgba(0, 0, 0, 0.16),
+    0 4px 12px rgba(0, 0, 0, 0.07),
+    inset 0 1px 0 color-mix(in srgb, var(--bg-surface) 72%, transparent);
+}
+
+[data-theme="dark"] :is(.select-menu, .datetime-popover, .topbar-popover, .activity-tooltip) {
+  border-color: color-mix(in srgb, var(--border) 90%, transparent);
+  box-shadow:
+    0 24px 64px rgba(0, 0, 0, 0.72),
+    0 4px 12px rgba(0, 0, 0, 0.48),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+[data-theme="dark"] :is(.card, .stat-card, .provider-sidebar, .provider-panel, .ranking-table-wrap, .up-card, .modal) {
+  box-shadow: var(--shadow-sm), inset 0 1px 0 rgba(255, 255, 255, 0.035);
+}
+
+.modal,
+.drawer {
+  background: color-mix(in srgb, var(--bg-raised) 96%, transparent);
+  -webkit-backdrop-filter: blur(24px) saturate(140%);
+  backdrop-filter: blur(24px) saturate(140%);
+}
+
+/* 弹层与遮罩统一物理退出过渡（配合 useTransitionPresence） */
+[data-popover] { animation: none; }
+[data-popover][inert] { pointer-events: none; }
+@media (prefers-reduced-motion: no-preference) {
+  [data-popover] {
+    --popover-offset: -6px;
+    transform-origin: top center;
+    transition: opacity var(--dur-pop) var(--ease-out), transform var(--dur-pop) var(--ease-out);
+  }
+  [data-popover^="bottom"] { --popover-offset: 6px; transform-origin: bottom center; }
+  [data-popover="top-left"] { transform-origin: top left; }
+  [data-popover="top-right"] { transform-origin: top right; }
+  [data-popover="bottom-left"] { transform-origin: bottom left; }
+  [data-popover="bottom-right"] { transform-origin: bottom right; }
+  [data-popover][inert] {
+    opacity: 0;
+    transform: translateY(var(--popover-offset)) scale(0.95);
+    transition-duration: 150ms;
+    transition-timing-function: var(--ease);
+  }
+  @starting-style {
+    [data-popover] {
+      opacity: 0;
+      transform: translateY(var(--popover-offset)) scale(0.95);
+    }
+  }
+}
+
+/* 模态框遮罩淡入淡出（弹窗本体由 modalMotion 从触发按钮处展开/收起） */
+.overlay[inert] { pointer-events: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .overlay {
+    transition: opacity 220ms var(--ease-out);
+  }
+  .overlay[inert] {
+    opacity: 0;
+    transition: opacity 220ms var(--ease);
+  }
+  @starting-style {
+    .overlay { opacity: 0; }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .overlay[inert] { opacity: 0; }
+}
+
+/* 卡片、表格行、按钮精细微交互 */
+.card,
+.stat-card,
+.provider-item,
+.plugin-list-item,
+.plugin-market-card {
+  transition:
+    border-color var(--dur) var(--ease),
+    box-shadow var(--dur) var(--ease),
+    background var(--dur-fast) var(--ease),
+    transform var(--dur) var(--ease-out);
+}
+.stat-card:hover,
+.plugin-market-card:hover {
+  border-color: var(--border);
+  box-shadow: var(--shadow-md);
+  transform: translateY(-1px);
+}
+
+.model-table tbody tr,
+.ranking-table tbody tr {
+  transition: background var(--dur-fast) var(--ease);
+}
+.model-table tbody tr.clickable:hover {
+  background: var(--bg-hover);
+}
+
+/* 运行状态呼吸点 */
+@media (prefers-reduced-motion: no-preference) {
+  .runtime-status.green .dot-green,
+  .plugin-status-dot.ready {
+    animation: kemo-breathe 2.8s ease-in-out infinite;
+  }
+}
+@keyframes kemo-breathe {
+  0%, 100% { opacity: .65; transform: scale(.92); }
+  50% { opacity: 1; transform: scale(1.08); }
+}
+
+/* View Transitions 圆形主题切换揭示 */
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-theme-reveal]::view-transition-old(root),
+  :root[data-theme-reveal]::view-transition-new(root) {
+    animation: none;
+    mix-blend-mode: normal;
+  }
+  :root[data-theme-reveal]::view-transition-new(root) {
+    animation: kemo-theme-reveal 480ms cubic-bezier(.32, 0, .18, 1) both;
+  }
+}
+@keyframes kemo-theme-reveal {
+  from { clip-path: circle(0 at var(--theme-origin)); }
+  to { clip-path: circle(var(--theme-radius) at var(--theme-edge)); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+  .stat-card:hover,
+  .plugin-market-card:hover {
+    transform: none;
+  }
+}

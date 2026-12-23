@@ -1,42 +1,48 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { Check, X } from 'lucide-react'
+import { AlertCircle, Check, Sparkles, X } from 'lucide-react'
 import type { Health, Verification } from '../data/types'
+import { useTransitionPresence } from '../hooks/useTransitionPresence'
 import { t } from '../i18n'
+import {
+  installModalOriginTracker,
+  panelMotion,
+  readModalOrigin,
+  resolveOriginRect,
+  type CapturedOrigin,
+} from '../utils/modalMotion'
+import { showToast, subscribeToasts, type ToastOptions, type ToastRecord } from '../utils/refreshFeedback'
+import { ExitFrame } from './ExitFrame'
+
+installModalOriginTracker()
 
 /* ------------------------------ toasts ------------------------------ */
 
-type ToastItem = { id: number; text: string }
-type ToastFn = (text: string) => void
+type ToastFn = (text: string, options?: ToastOptions) => void
 
-const ToastContext = createContext<ToastFn>(() => {})
+const ToastContext = createContext<ToastFn>((text, options) => showToast(text, options))
 
 export function ToastProvider({ children }: { children: ReactNode }) {
-  const [items, setItems] = useState<ToastItem[]>([])
-  const nextId = useRef(1)
-  const timers = useRef<number[]>([])
+  const [items, setItems] = useState<ToastRecord[]>([])
 
-  const push = useCallback<ToastFn>((text) => {
-    const id = nextId.current++
-    setItems((prev) => [...prev, { id, text }])
-    const timer = window.setTimeout(() => {
-      setItems((prev) => prev.filter((item) => item.id !== id))
-    }, 2600)
-    timers.current.push(timer)
-  }, [])
-
-  useEffect(() => () => {
-    for (const timer of timers.current) window.clearTimeout(timer)
-  }, [])
+  useEffect(() => subscribeToasts(setItems), [])
 
   return (
-    <ToastContext.Provider value={push}>
+    <ToastContext.Provider value={showToast}>
       {children}
-      <div className="toast-wrap" aria-live="polite">
+      <div className="toast-stack" aria-live="polite">
         {items.map((item) => (
-          <div className="toast" key={item.id}>
-            <Check size={14} strokeWidth={2.4} />
-            {item.text}
+          <div
+            className={`toast is-${item.kind}${item.leaving ? ' is-leaving' : ''}`}
+            data-slot={item.slot}
+            key={item.id}
+          >
+            {item.slot === 'refresh-egg'
+              ? <Sparkles size={14} strokeWidth={2.2} />
+              : item.kind === 'error'
+                ? <AlertCircle size={14} strokeWidth={2.2} />
+                : <Check size={14} strokeWidth={2.4} />}
+            <span>{item.text}</span>
           </div>
         ))}
       </div>
@@ -147,7 +153,7 @@ export function Toggle({
   return (
     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
       {control}
-      <span style={{ fontSize: 11.5, color: 'var(--text-2)' }}>{label}</span>
+      <span style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>{label}</span>
     </span>
   )
 }
@@ -171,30 +177,86 @@ export function Modal({
   footer?: ReactNode
   width?: number
 }) {
+  const [closing, setClosing] = useState(false)
+  const overlayRef = useRef<HTMLDivElement>(null)
+  const modalRef = useRef<HTMLDivElement>(null)
+  const originRef = useRef<CapturedOrigin | undefined>(undefined)
+  const motionRef = useRef<Animation | undefined>(undefined)
+  const wasActiveRef = useRef(false)
+
+  const active = open && !closing
+  const present = useTransitionPresence(active, overlayRef, 'opacity')
+
   useEffect(() => {
-    if (!open) return
+    if (!open && closing) setClosing(false)
+  }, [open, closing])
+
+  useEffect(() => {
+    if (closing && !present && open) onClose()
+  }, [closing, present, open, onClose])
+
+  const dismiss = useCallback(() => {
+    if (!open || closing) return
+    setClosing(true)
+  }, [open, closing])
+
+  useLayoutEffect(() => {
+    if (!present) {
+      wasActiveRef.current = false
+      originRef.current = undefined
+      motionRef.current?.cancel()
+      motionRef.current = undefined
+      return
+    }
+    const modal = modalRef.current
+    if (!modal) return
+    if (active && !wasActiveRef.current) {
+      wasActiveRef.current = true
+      originRef.current = readModalOrigin()
+      motionRef.current = panelMotion(modal, resolveOriginRect(originRef.current), true, motionRef.current)
+    } else if (!active && wasActiveRef.current) {
+      wasActiveRef.current = false
+      motionRef.current = panelMotion(modal, resolveOriginRect(originRef.current), false, motionRef.current)
+    }
+  }, [active, present])
+
+  useLayoutEffect(() => () => {
+    motionRef.current?.cancel()
+    motionRef.current = undefined
+  }, [])
+
+  useEffect(() => {
+    if (!active) return
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
+      if (event.key === 'Escape') dismiss()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open, onClose])
+  }, [active, dismiss])
 
-  if (!open) return null
+  if (!present) return null
   return (
-    <div className="overlay" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
-      <div className="modal" style={width ? { maxWidth: width } : undefined} role="dialog" aria-modal="true" aria-label={title}>
-        <div className="modal-head">
-          <div style={{ minWidth: 0 }}>
-            <div className="modal-title">{t(title)}</div>
-            {subtitle ? <div className="modal-sub">{t(subtitle)}</div> : null}
+    <div
+      ref={overlayRef}
+      className="overlay"
+      inert={!active}
+      aria-hidden={!active}
+      onMouseDown={(event) => { if (active && event.target === event.currentTarget) dismiss() }}
+    >
+      <div ref={modalRef} className="modal" style={width ? { maxWidth: width } : undefined} role="dialog" aria-modal="true" aria-label={title}>
+        <ExitFrame exiting={!active && present}>
+          <div className="modal-head">
+            <div style={{ minWidth: 0 }}>
+              <div className="modal-title">{t(title)}</div>
+              {subtitle ? <div className="modal-sub">{t(subtitle)}</div> : null}
+            </div>
+            <button type="button" className="icon-btn" style={{ marginLeft: 'auto' }} onClick={dismiss} aria-label={t('关闭')}>
+              <X size={15} />
+            </button>
           </div>
-          <button type="button" className="icon-btn" style={{ marginLeft: 'auto' }} onClick={onClose} aria-label={t('关闭')}>
-            <X size={15} />
-          </button>
-        </div>
-        <div className="modal-body">{children}</div>
-        {footer ? <div className="modal-foot">{footer}</div> : null}
+          <div className="modal-body">{children}</div>
+          {footer ? <div className="modal-foot">{footer}</div> : null}
+        </ExitFrame>
       </div>
     </div>
   )

@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import { Check, CircleAlert, FlaskConical, Layers, LoaderCircle, Search, X } from 'lucide-react'
 import { useAction, useConsole } from '../console'
 import type { Entity } from '../console'
+import { SelectionPill } from '../components/SelectionPill'
 import { PageHeader, VerifyBadge } from '../components/UI'
 import { Empty, ErrorBar } from '../components/Form'
 import { ModelEditor } from '../components/ModelEditor'
@@ -87,7 +88,8 @@ export default function Models() {
     <div className="provider-workspace model-workspace">
       <aside className="provider-sidebar">
         <div className="provider-sidebar-head"><span>{t('提供商')}</span><span className="tag">{providerGroups.length}</span></div>
-        <nav className="provider-list model-provider-list" aria-label={t('提供商')}>
+        <nav className="provider-list model-provider-list pill-host" aria-label={t('提供商')}>
+          <SelectionPill value={activeProvider?.id ?? '/all'} elastic />
           <button type="button" className={`provider-item${!activeProvider ? ' selected' : ''}`}
             aria-current={!activeProvider ? 'page' : undefined} aria-controls="model-provider-panel" onClick={() => setProvider('')}>
             <span className="up-logo"><Layers size={17} /></span>
@@ -105,7 +107,7 @@ export default function Models() {
         </nav>
       </aside>
       <section className="provider-panel model-provider-panel" id="model-provider-panel" aria-labelledby="model-provider-title">
-      <div className="panel-head"><h2 className="panel-title" id="model-provider-title">{activeProvider?.name ?? t('全部提供商')}</h2><span className="tag">{visibleModels.length} {t('模型')}</span></div>
+      <div className="panel-head"><h2 className="panel-title" id="model-provider-title" title={activeProvider?.name}>{activeProvider?.name ?? t('全部提供商')}</h2><span className="tag">{visibleModels.length} {t('模型')}</span></div>
     <div className="table-scroll"><table className="model-table"><thead><tr>{['公开模型', '任务类型', '路由', '状态', '操作'].map(label => <th key={label}>{t(label)}</th>)}</tr></thead><tbody>
       {visibleModels.map(m => <Fragment key={m.id}><tr><td><div className="model-id" title={m.id}>{m.id}</div><div className="muted small model-display-name" title={m.display_name}>{m.display_name}</div></td><td>{m.task}</td><td>{data!.deployments.filter(d => d.public_model === m.id).length}</td><td><VerifyBadge status={m.verification} /></td><td className="model-actions-cell"><div className="row-actions model-actions">
         {m.plugin_id ? <Link className="btn btn-sm" to={`/advanced-plugins?plugin=${encodeURIComponent(m.plugin_id)}`}>{t('管理插件')}</Link> : <>

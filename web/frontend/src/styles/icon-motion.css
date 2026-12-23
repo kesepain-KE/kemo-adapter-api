@@ -1,0 +1,121 @@
+/* ============================================================================
+   icon-motion · 双图层深度与子路径微交互动效
+   ========================================================================= */
+
+:where(.ki-icon) .ki-fill {
+  fill: currentColor;
+  fill-opacity: var(--icon-depth);
+  stroke: none;
+}
+.ki-icon .ki-outline { stroke: currentColor; }
+.ki-icon[data-icon-filled] .ki-toggle-fill { fill-opacity: 1; }
+
+:where(.ki-icon [class]) {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.ki-orbit-group, .ki-spin-arc, .ki-refresh-ring { transform-box: view-box; }
+
+.theme-orbit { display: grid; place-items: center; }
+.theme-orbit > span { display: grid; grid-area: 1/1; }
+.theme-orbit > span:first-child { opacity: 0; transform: rotate(-90deg) scale(.4); }
+[data-theme="dark"] .theme-orbit > span:first-child { opacity: 1; transform: none; }
+[data-theme="dark"] .theme-orbit > span:last-child { opacity: 0; transform: rotate(90deg) scale(.4); }
+
+@keyframes ki-matrix-wave {
+  40% { opacity: .25; transform: scale(.52); }
+}
+@keyframes ki-pop-kf { 0%{transform:scale(0.7)} 65%{transform:scale(1.16)} 100%{transform:scale(1)} }
+@keyframes ki-stroke-draw { 0% { stroke-dasharray: 1; stroke-dashoffset: 1; opacity: 0.3; } 100% { stroke-dasharray: 1; stroke-dashoffset: 0; opacity: 1; } }
+@keyframes ki-ekg-draw { 0%{stroke-dasharray:1;stroke-dashoffset:1} 100%{stroke-dasharray:1;stroke-dashoffset:0} }
+@keyframes ki-gear-turn { 0%{transform:rotate(0)} 100%{transform:rotate(90deg)} }
+@keyframes ki-refresh-once { 0%{transform:rotate(0)} 100%{transform:rotate(360deg)} }
+@keyframes ki-search-tilt { 0%,100%{transform:rotate(0) scale(1)} 40%{transform:rotate(-10deg) scale(1.06)} 75%{transform:rotate(4deg) scale(1.02)} }
+@keyframes ki-copy-slide { 0%,100%{transform:translate(0,0)} 50%{transform:translate(-1.3px,-1.3px)} }
+@keyframes ki-check-pop { 0%{stroke-dasharray:1;stroke-dashoffset:1;transform:scale(0.8)} 70%{stroke-dasharray:1;stroke-dashoffset:0;transform:scale(1.08)} 100%{stroke-dasharray:1;stroke-dashoffset:0;transform:scale(1)} }
+@keyframes ki-lid-open { 0%,100%{transform:translateY(0) rotate(0)} 45%{transform:translateY(-2px) rotate(-14deg)} }
+@keyframes ki-line-grow { 0%{transform:scaleX(0.35);opacity:0.4} 100%{transform:scaleX(1);opacity:1} }
+@keyframes ki-panel-slide { 0%,100%{transform:translateX(0)} 50%{transform:translateX(var(--ki-panel-shift, -1.6px))} }
+@keyframes ki-sun-spin { 0%{transform:rotate(0) scale(1)} 50%{transform:rotate(25deg) scale(1.08)} 100%{transform:rotate(45deg) scale(1)} }
+@keyframes ki-moon-rock { 0%,100%{transform:rotate(0)} 35%{transform:rotate(-14deg)} 70%{transform:rotate(6deg)} }
+@keyframes ki-block-lift { 0%,100%{transform:translateY(0)} 45%{transform:translateY(-1.8px)} }
+@keyframes ki-type-widen { 0%,100%{transform:scaleX(1)} 45%{transform:scaleX(1.12)} }
+@keyframes ki-press { 0%,100%{transform:scale(1)} 45%{transform:scale(0.92) translateY(1px)} }
+@keyframes ki-package-lift { 0%,100%{transform:translateY(0)} 45%{transform:translateY(-1.8px)} }
+@keyframes ki-dl-glide { 0%,100%{transform:translateY(0)} 45%{transform:translateY(2.2px)} }
+@keyframes ki-ul-glide { 0%,100%{transform:translateY(0)} 45%{transform:translateY(-2.2px)} }
+@keyframes ki-fold-nudge { 0%,100%{transform:scale(1)} 50%{transform:scale(1.12)} }
+@keyframes ki-arrow-lift { 0%{transform:translateY(0)} 45%{transform:translateY(-2.6px)} 100%{transform:translateY(0)} }
+@keyframes ki-ext-link { 0%,100%{transform:translate(0,0)} 45%{transform:translate(1.8px,-1.8px)} }
+@keyframes ki-key-turn { 0%,100%{transform:rotate(0)} 40%{transform:rotate(-18deg)} 75%{transform:rotate(8deg)} }
+@keyframes ki-server-blink { 0%,100%{opacity:1} 45%{opacity:0.25} }
+@keyframes ki-plug-connect { 0%,100%{transform:translateY(0)} 45%{transform:translateY(-1.6px)} }
+@keyframes ki-shake-kf { 0%,100%{transform:translateX(0)} 22%{transform:translateX(-1.8px)} 45%{transform:translateX(1.8px)} 68%{transform:translateX(-1px)} 85%{transform:translateX(1px)} }
+@keyframes ki-zap-pop { 0%,100%{transform:scale(1);opacity:1} 35%{transform:scale(1.14) translateY(-0.8px);opacity:0.75} 70%{transform:scale(1.04);opacity:1} }
+
+@media (prefers-reduced-motion: no-preference) {
+  .theme-orbit > span { transition: transform 360ms var(--ease-pop), opacity 210ms ease; }
+  .theme-orbit:hover { animation: ki-moon-rock 460ms var(--ease-out); }
+  .ki-anim-matrix rect { transform-box: fill-box; transform-origin: center; }
+  .ki-anim-matrix rect:is(:nth-child(2), :nth-child(4)) { --lag: 55ms; }
+  .ki-anim-matrix rect:is(:nth-child(3), :nth-child(5), :nth-child(7)) { --lag: 110ms; }
+  .ki-anim-matrix rect:is(:nth-child(6), :nth-child(8)) { --lag: 165ms; }
+  .ki-anim-matrix rect:last-child { --lag: 220ms; }
+  label:is(:hover, :focus-within) .ki-anim-matrix rect {
+    animation: ki-matrix-wave 460ms var(--ease-out) var(--lag, 0ms);
+  }
+  .ki-icon .ki-fill { transition: fill-opacity var(--dur) var(--ease-out); }
+  .ki-spin-arc { animation: spin var(--dur-icon-spin) steps(10) infinite; }
+  .copy-feedback .ki-check-stroke { animation: ki-check-pop var(--dur-pop) var(--ease-pop) both; }
+}
+
+.nav-item.active .ki-fill { fill-opacity: var(--icon-depth-hover); }
+
+:where(
+  :is(button:enabled, a[href], summary):is(:hover, :focus-visible) > .ki-icon,
+  :is(button:enabled, a[href], summary):is(:hover, :focus-visible) > span > .ki-icon,
+  a[href][data-icon-playing] > .ki-icon,
+  button:enabled[data-icon-playing] > .ki-icon,
+  .theme-choice[aria-checked="true"] .theme-choice-check,
+  .provider-search:focus-within > .ki-icon,
+  .search:focus-within > .ki-icon
+) {
+  .ki-fill { fill-opacity: var(--icon-depth-hover); }
+
+  @media (prefers-reduced-motion: no-preference) {
+    &.ki-anim-dashboard .ki-dash-a { animation: ki-pop-kf 360ms var(--ease-pop) both; }
+    &.ki-anim-dashboard .ki-dash-b { animation: ki-pop-kf 360ms var(--ease-pop) 80ms both; }
+    &.ki-anim-server .ki-srv-led-1 { animation: ki-server-blink 420ms ease 0ms both; }
+    &.ki-anim-server .ki-srv-led-2 { animation: ki-server-blink 420ms ease 120ms both; }
+    &.ki-anim-blocks .ki-blk-top { animation: ki-block-lift 440ms var(--ease-pop) both; }
+    &.ki-anim-pkg .ki-pkg-box { animation: ki-package-lift 420ms var(--ease-pop) both; }
+    &.ki-anim-route .ki-route-path { animation: ki-stroke-draw 520ms var(--ease-out) both; }
+    &.ki-anim-key .ki-key-body { animation: ki-key-turn 460ms var(--ease-out) both; }
+    &.ki-anim-lines .ki-line-1 { transform-origin: left center; animation: ki-line-grow 360ms var(--ease-out) 0ms both; }
+    &.ki-anim-lines .ki-line-2 { transform-origin: left center; animation: ki-line-grow 360ms var(--ease-out) 100ms both; }
+    &.ki-anim-plug .ki-plug-body { animation: ki-plug-connect 420ms var(--ease-pop) both; }
+    &.ki-anim-layers .ki-layer-top { animation: ki-block-lift 420ms var(--ease-pop) both; }
+    &.ki-anim-ekg .ki-ekg-path { animation: ki-ekg-draw 560ms var(--ease-out) both; }
+    &.ki-anim-gear .ki-gear { animation: ki-gear-turn 540ms var(--ease-out) both; }
+    &.ki-anim-panel :is(.ki-panel-bar, .ki-panel-divider) { animation: ki-panel-slide 420ms var(--ease-out) both; }
+    &.ki-anim-copy .ki-copy-front { animation: ki-copy-slide 400ms var(--ease-out) both; }
+    &.ki-anim-check .ki-check-stroke { animation: ki-check-pop var(--dur-pop) var(--ease-pop) both; }
+    &.ki-anim-refresh .ki-refresh-ring { animation: ki-refresh-once 560ms var(--ease-out) both; }
+    &.ki-anim-search .ki-search-lens { animation: ki-search-tilt 480ms var(--ease-out) both; }
+    &.ki-anim-trash .ki-trash-lid { transform-origin: left bottom; animation: ki-lid-open 460ms var(--ease-pop) both; }
+    &.ki-anim-sun .ki-sun-rays { animation: ki-sun-spin 520ms var(--ease-out) both; }
+    &.ki-anim-moon .ki-moon-body { animation: ki-moon-rock 520ms var(--ease-out) both; }
+    &.ki-anim-type .ki-type-bar { animation: ki-type-widen 400ms var(--ease-pop) both; }
+    &.ki-anim-press .ki-press-mark { animation: ki-press 380ms var(--ease-pop) both; }
+    &.ki-anim-save .ki-save-body { animation: ki-press 380ms var(--ease-pop) both; }
+    &.ki-anim-download .ki-dl-arrow { animation: ki-dl-glide 420ms var(--ease-pop) both; }
+    &.ki-anim-upload .ki-ul-arrow { animation: ki-ul-glide 420ms var(--ease-pop) both; }
+    &.ki-anim-file .ki-file-fold { transform-origin: bottom left; animation: ki-fold-nudge 380ms var(--ease-pop) both; }
+    &.ki-anim-extlink .ki-ext-arrow { animation: ki-ext-link 420ms var(--ease-pop) both; }
+    &.ki-anim-info .ki-info-ring { animation: ki-fold-nudge 420ms var(--ease-pop) both; }
+    &.ki-anim-info .ki-info-dot { animation: ki-arrow-lift 360ms var(--ease-pop) 60ms both; }
+    &.ki-anim-zap .ki-zap-bolt { animation: ki-zap-pop 420ms var(--ease-pop) both; }
+    &.ki-anim-draw .ki-draw { animation: ki-stroke-draw 380ms var(--ease-out) both; }
+    &.ki-anim-shake .ki-shake-body { animation: ki-shake-kf 420ms var(--ease-out) both; }
+  }
+}

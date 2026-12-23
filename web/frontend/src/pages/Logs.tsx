@@ -1,13 +1,17 @@
-import { useEffect, useState } from 'react'
-import { ChevronRight, RefreshCw, Search } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { ChevronRight, Search } from 'lucide-react'
 import { api, useConsole } from '../console'
 import type { Entity } from '../console'
+import { CopyLabel } from '../components/CopyLabel'
+import { KemoIcon } from '../components/KemoIcon'
+import { SelectionPill } from '../components/SelectionPill'
 import { Modal, PageHeader, useToast } from '../components/UI'
 import { Empty, ErrorBar, Field } from '../components/Form'
 import { Select } from '../components/Select'
 import { DateTimePicker } from '../components/DateTimePicker'
 import { t } from '../i18n'
 import { formatCost } from '../costs'
+import { manualRefresh } from '../utils/refreshFeedback'
 
 const emptyFilters = { start: '', end: '', model: '', task: '', log_type: '', status: '' }
 type Filters = typeof emptyFilters
@@ -46,17 +50,35 @@ export default function Logs() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [detail, setDetail] = useState<Entity | null>(null)
+  const waiter = useRef<((ok: boolean) => void) | null>(null)
   useEffect(() => {
     const controller = new AbortController()
+    let ok = false
     const params = new URLSearchParams({ limit: '50', offset: String(offset) })
     Object.entries(filters).forEach(([key, value]) => {
       if (value) params.set(key, key === 'start' || key === 'end' ? new Date(value).toISOString() : value)
     })
     setBusy(true); setError('')
-    api(`/logs?${params}`, { signal: controller.signal }).then(value => setItems(value.items)).catch(cause => {
+    api(`/logs?${params}`, { signal: controller.signal }).then(value => { ok = true; setItems(value.items) }).catch(cause => {
       if (!controller.signal.aborted) setError(cause.message)
-    }).finally(() => { if (!controller.signal.aborted) setBusy(false) })
-    return () => controller.abort()
+    }).finally(() => {
+      if (!controller.signal.aborted) {
+        setBusy(false)
+        const resolve = waiter.current
+        if (resolve) {
+          waiter.current = null
+          resolve(ok)
+        }
+      }
+    })
+    return () => {
+      controller.abort()
+      const resolve = waiter.current
+      if (resolve) {
+        waiter.current = null
+        resolve(true)
+      }
+    }
   }, [filters, offset, refresh])
   const edit = (key: keyof Filters, value: string) => setDraft({ ...draft, [key]: value })
   const options = (labels: Record<string, string>, all: string) => [
@@ -64,7 +86,11 @@ export default function Logs() {
   ]
   return <div className="page logs-page">
     <PageHeader title="调用记录"
-      actions={<button className="btn" disabled={busy} onClick={() => setRefresh(refresh + 1)}><RefreshCw size={13} />{t('刷新')}</button>} />
+      actions={<button className="btn" disabled={busy} onClick={() => {
+        const wait = new Promise<boolean>(resolve => { waiter.current = resolve })
+        setRefresh(refresh + 1)
+        void manualRefresh(() => wait)
+      }}><KemoIcon name="refresh" size={13} />{t('刷新')}</button>} />
     <form className="card log-filters" onSubmit={event => {
       event.preventDefault(); setOffset(0); setFilters({ ...draft }); setRefresh(refresh + 1)
     }}>
@@ -159,7 +185,8 @@ function LogDetail({ item, onClose }: { item: Entity; onClose: () => void }) {
     <div className="log-detail-metrics">{metrics.map(([label, value]) => <div key={label}><span>{t(label)}</span><strong>{value}</strong></div>)}</div>
     <div className="log-price"><span>{t('价格快照')} · / 1M token</span>
       <span>{t('输入')} {item.price.input_per_million ?? '—'} · {t('输出')} {item.price.output_per_million ?? '—'} · {t('缓存')} {item.price.cached_input_per_million ?? '—'} {item.price.currency}</span></div>
-    <div className="provider-tabs log-detail-tabs" role="tablist" aria-label={t('调用正文')}>
+    <div className="provider-tabs log-detail-tabs pill-host" role="tablist" aria-label={t('调用正文')}>
+      <SelectionPill value={tab} elastic />
       {bodyTabs.map(([id, label]) =>
         <button key={id} type="button" role="tab" aria-selected={tab === id} className={`provider-tab${tab === id ? ' active' : ''}`} onClick={() => setTab(id)}>{t(label)}</button>)}
     </div>
@@ -173,6 +200,7 @@ function LogDetail({ item, onClose }: { item: Entity; onClose: () => void }) {
 
 function LogBody({ content: { text, offsets }, preview }: { content: LogText; preview: boolean }) {
   const [page, setPage] = useState(0)
+  const [copied, setCopied] = useState(false)
   const toast = useToast()
   const last = offsets.length - 2
 
@@ -189,6 +217,8 @@ function LogBody({ content: { text, offsets }, preview }: { content: LogText; pr
           if (!document.execCommand('copy')) throw new Error()
         } finally { document.removeEventListener('copy', onCopy) }
       }
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 2000)
       toast(t('已复制'))
     } catch { toast(t('浏览器拒绝访问剪贴板')) }
   }
@@ -201,7 +231,9 @@ function LogBody({ content: { text, offsets }, preview }: { content: LogText; pr
         <button type="button" className="btn" disabled={page === last} onClick={() => setPage(page + 1)}>{t('下一页')}</button>
         <button type="button" className="btn" disabled={page === last} onClick={() => setPage(last)}>{t('跳到末尾')}</button>
       </>}
-      <button type="button" className="btn" onClick={copy}>{t(preview ? '复制预览' : '复制全文')}</button>
+      <button type="button" className={`btn${copied ? ' copy-feedback' : ''}`} onClick={copy}>
+        <CopyLabel copied={copied} label={preview ? '复制预览' : '复制全文'} copiedLabel="已复制" />
+      </button>
     </div>
     <pre key={page} className="config-preview log-body" role="tabpanel">{text.slice(offsets[page], offsets[page + 1])}</pre>
   </>

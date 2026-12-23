@@ -1,0 +1,207 @@
+/* ============================================================================
+   patterns · SelectionPill 流体指示器、Rail Dock 缩放、页面编排与 CountUp
+   ========================================================================= */
+
+/* 1. 流体/弹性选中胶囊 */
+.pill-host { position: relative; isolation: isolate; }
+.selection-pill {
+  position: absolute;
+  pointer-events: none;
+  z-index: -1;
+  border-radius: var(--r-full);
+  background: var(--sidebar-active);
+  box-shadow: inset 0 0 0 1px var(--border-subtle), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  transition: background-color var(--dur) var(--ease);
+}
+[data-theme="dark"] .selection-pill {
+  box-shadow: inset 0 0 0 1px var(--border-subtle), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+.sidebar.compact .selection-pill {
+  background: var(--accent);
+}
+.sidebar.compact .pill-host .nav-item.active {
+  background: transparent;
+}
+.settings-tabs.pill-host .selection-pill,
+.segmented.pill-host .selection-pill,
+.settings-group-nav.pill-host .selection-pill {
+  background: var(--bg-surface);
+  border-radius: var(--r-sm);
+  box-shadow: var(--shadow-xs), inset 0 0 0 1px var(--border-subtle);
+}
+.provider-list.pill-host .selection-pill,
+.plugin-list.pill-host .selection-pill,
+.key-model-providers.pill-host .selection-pill {
+  background: var(--accent-soft);
+  border-radius: var(--r-md);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+.calendar-days.pill-host .selection-pill {
+  background: var(--accent);
+  border-radius: var(--r-sm);
+  box-shadow: inset 0 1px 2px rgba(255, 255, 255, 0.22), 0 2px 5px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.pill-host .calendar-day.selected,
+.pill-host .calendar-day.selected:hover {
+  background: transparent;
+  box-shadow: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .calendar-days .calendar-day { transition: background-color 150ms var(--ease), color 150ms var(--ease), scale 160ms var(--ease-pop); }
+  .calendar-days.pill-host .calendar-day.selected { transition-delay: 85ms; }
+  .calendar-days .calendar-day:active:not(:disabled) { scale: .91; }
+  .calendar-head .icon-btn,
+  .datetime-actions .btn { transition: background-color 170ms var(--ease), scale 170ms var(--ease-pop); }
+  .calendar-head .icon-btn:active,
+  .datetime-actions .btn:active { scale: .92; }
+  .calendar-days[data-dir="next"] { animation: calendar-slide-next 240ms cubic-bezier(.22, 1, .36, 1) both; }
+  .calendar-days[data-dir="prev"] { animation: calendar-slide-prev 240ms cubic-bezier(.22, 1, .36, 1) both; }
+}
+@keyframes calendar-slide-next { from { opacity: 0; translate: 18px 0; } }
+@keyframes calendar-slide-prev { from { opacity: 0; translate: -18px 0; } }
+:is(.page-tabs:not(.settings-tabs), .provider-tabs, .plugin-detail-tabs).pill-host .selection-pill {
+  background: transparent;
+  border-radius: 0;
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.pill-host .nav-item.active,
+.pill-host .segmented button[aria-selected="true"],
+.pill-host.segmented button[aria-selected="true"],
+.pill-host.settings-tabs button[aria-selected="true"],
+.pill-host.settings-group-nav > button[aria-current="page"],
+.pill-host .provider-item.selected,
+.pill-host .plugin-list-item.selected,
+.pill-host .key-model-provider.active {
+  background: transparent;
+  box-shadow: none;
+  border-color: transparent;
+}
+
+/* 2. 侧栏 Rail 模式 Dock 邻域放大 + 悬浮胶囊提示 */
+.rail-hint {
+  position: fixed;
+  z-index: 100;
+  pointer-events: none;
+  translate: 0 -50%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(240px, 62vw);
+  background: var(--bg-raised);
+  color: var(--text-primary);
+  font-size: var(--t-xs);
+  font-weight: 530;
+  padding: 6px 12px;
+  box-shadow: var(--shadow-md);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-full);
+  white-space: nowrap;
+}
+.rail-hint b { color: var(--warning); font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: no-preference) {
+  .rail-hint { transform-origin: left center; animation: rail-show 160ms var(--ease-out) 65ms backwards; }
+  .sidebar.compact .nav-item > .ki-icon,
+  .sidebar.compact .nav-item > span:first-child { transition: scale 185ms var(--ease-pop); }
+  .sidebar.compact .nav-item:focus-visible > .ki-icon { scale: 1.18; }
+  @media (hover: hover) and (pointer: fine) {
+    .sidebar.compact .nav-item:hover > .ki-icon { scale: 1.32; }
+    .sidebar.compact .nav-item:is(:has(+ .nav-item:hover), .nav-item:hover + .nav-item) > .ki-icon { scale: 1.13; }
+    .sidebar.compact .brand-icon { transition: scale 200ms var(--ease-pop); }
+    .sidebar.compact .brand-icon:hover { scale: 1.12; }
+  }
+}
+@keyframes rail-show { from { opacity: 0; transform: translateX(-5px) scale(.95); } }
+
+/* 3. 复制滚动反馈 */
+.copy-roll { display: inline-grid; white-space: nowrap; overflow: hidden; text-align: center; }
+.copy-roll > span, .copy-roll::before { grid-area: 1 / 1; }
+.copy-roll::before { content: attr(data-other); opacity: 0; }
+.copy-roll[data-copied="true"] { color: var(--success); }
+@keyframes copy-rise { from { translate: 0 100%; } }
+@keyframes copy-lift { from { opacity: 1; } to { translate: 0 -100%; opacity: 0; } }
+@media (prefers-reduced-motion: no-preference) {
+  .copy-roll[data-copied="true"] > span { animation: copy-rise 240ms var(--ease-pop); }
+  .copy-roll[data-copied="true"]::before { animation: copy-lift 190ms var(--ease-out); }
+}
+
+/* 4. 首次数字滚入 CountUp */
+.count-up { font-variant-numeric: tabular-nums; }
+.count-up[data-counting] { position: relative; -webkit-text-fill-color: transparent; }
+.count-up[data-counting]::after {
+  content: attr(data-counting);
+  position: absolute;
+  inset: 0;
+  white-space: nowrap;
+  text-align: start;
+  -webkit-text-fill-color: currentColor;
+}
+
+/* 5. 页面级分阶段入场编排（仅首屏少量区域，不阻塞长列表） */
+@keyframes stage-in { from { opacity: 0; translate: 0 14px; } }
+@keyframes home-pop {
+  from { opacity: 0; translate: 0 18px; scale: .94; }
+  64% { opacity: 1; translate: 0 -1.5px; scale: 1.008; }
+}
+@keyframes tile-awake {
+  from { opacity: 0; translate: -12px 6px; scale: .98; }
+  to { opacity: 1; translate: 0; scale: 1; }
+}
+@keyframes label-arrive { from { opacity: 0; translate: -6px; } }
+
+@media (prefers-reduced-motion: no-preference) {
+  .app:not(.compact) :is(.brand-info, .nav-item .label) {
+    animation: label-arrive 205ms var(--ease-out) 60ms backwards;
+  }
+  .page > .page-head { animation: stage-in 250ms var(--ease-out) backwards; }
+  .page > :is(.toolbar, .page-tabs, .diagnostics-toolbar) {
+    animation: stage-in 290ms var(--ease-out) 65ms backwards;
+  }
+  .stat-grid > .stat-card,
+  .diagnostics-metrics > .stat-card,
+  .terminal-stats > .stat-card {
+    animation: home-pop 380ms var(--ease-out) 70ms backwards;
+  }
+  .stat-grid > .stat-card:nth-child(2),
+  .diagnostics-metrics > .stat-card:nth-child(2),
+  .terminal-stats > .stat-card:nth-child(2) { animation-delay: 115ms; }
+  .stat-grid > .stat-card:nth-child(3),
+  .diagnostics-metrics > .stat-card:nth-child(3),
+  .terminal-stats > .stat-card:nth-child(3) { animation-delay: 160ms; }
+  .stat-grid > .stat-card:nth-child(4),
+  .diagnostics-metrics > .stat-card:nth-child(4),
+  .terminal-stats > .stat-card:nth-child(4) { animation-delay: 205ms; }
+  .diagnostics-metrics > .stat-card:nth-child(n+5) { animation-delay: 245ms; }
+
+  .page > :is(.card, .activity-card, .provider-workspace, .plugins-workbench, .settings-workspace, .ranking-section) {
+    animation: stage-in 320ms var(--ease-out) 130ms backwards;
+  }
+
+  .plugin-market-grid > .plugin-market-card:nth-child(-n+6),
+  .provider-list > .provider-item:nth-child(-n+6),
+  .plugin-list > .plugin-list-item:nth-child(-n+6) {
+    animation: tile-awake 300ms var(--ease-out) calc(120ms + var(--arrival, 0) * 42ms) backwards;
+  }
+  :is(.plugin-market-card, .provider-item, .plugin-list-item) {
+    --arrival: 0;
+    &:nth-child(2) { --arrival: 1; }
+    &:nth-child(3) { --arrival: 2; }
+    &:nth-child(4) { --arrival: 3; }
+    &:nth-child(5) { --arrival: 4; }
+    &:nth-child(6) { --arrival: 5; }
+  }
+}
+
+/* 6. 开关果冻回弹（对齐 kemo-agent .switch） */
+@media (prefers-reduced-motion: no-preference) {
+  .toggle::after {
+    transition: transform 250ms var(--ease-pop), scale 160ms var(--ease-out);
+  }
+  .toggle:enabled:active::after {
+    scale: 1.2 0.92;
+    transform-origin: left center;
+  }
+  .toggle.on:enabled:active::after {
+    transform-origin: right center;
+  }
+}
