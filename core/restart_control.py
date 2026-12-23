@@ -50,6 +50,7 @@ class RestartRequest:
     requested_at: str
     drain_timeout_seconds: float
     startup_timeout_seconds: float
+    optimize_storage: bool = False
 
     @classmethod
     def create(
@@ -60,6 +61,7 @@ class RestartRequest:
         requested_by: str,
         drain_timeout_seconds: float,
         startup_timeout_seconds: float,
+        optimize_storage: bool = False,
     ) -> "RestartRequest":
         normalized_reason = " ".join(reason.split())[:500] or "manual restart"
         return cls(
@@ -70,6 +72,7 @@ class RestartRequest:
             requested_at=utc_now(),
             drain_timeout_seconds=drain_timeout_seconds,
             startup_timeout_seconds=startup_timeout_seconds,
+            optimize_storage=optimize_storage,
         )
 
     @classmethod
@@ -82,6 +85,7 @@ class RestartRequest:
             requested_at=str(value["requested_at"]),
             drain_timeout_seconds=float(value["drain_timeout_seconds"]),
             startup_timeout_seconds=float(value["startup_timeout_seconds"]),
+            optimize_storage=value.get("optimize_storage") is True,
         )
 
 

@@ -1004,7 +1004,10 @@ class SQLiteExecutionStore:
         connection = self._require_connection()
         if int(connection.execute("PRAGMA auto_vacuum").fetchone()[0]) != 2:
             return
-        connection.execute(f"PRAGMA incremental_vacuum({max(1, pages)})")
+        # SQLite emits a row per page; dropping the cursor only releases one page.
+        free = int(connection.execute("PRAGMA freelist_count").fetchone()[0])
+        if free >= 256 and free * 4 >= connection.execute("PRAGMA page_count").fetchone()[0]:
+            connection.execute(f"PRAGMA incremental_vacuum({max(1, pages)})").fetchall()
 
     @staticmethod
     def _response_json(response: KemoResponse | None) -> str | None:

@@ -23,6 +23,7 @@ from core.yaml_config import startup_values, load_startup_environment
 
 from core.restart_control import (
     RestartAlreadyRunning,
+    atomic_json,
     RestartPaths,
     RestartRequest,
     process_exists,
@@ -472,6 +473,20 @@ def _replacement_process(args: argparse.Namespace) -> int:
         release_restart(paths)
         return 4
 
+    request = read_json(paths.request) or {}
+    if request.get("request_id") == args.request_id and request.get("optimize_storage") is True:
+        atomic_json(paths.lock, {**lock, "maintenance_pid": os.getpid()})
+        write_restart_status(paths, request_id=args.request_id, phase="maintenance",
+                             message="正在离线备份、迁移、校验并回收存储空间")
+        try:
+            from storage.maintenance import optimize
+            optimize(PROJECT_ROOT / "data")
+        except Exception as exc:
+            write_restart_status(paths, request_id=args.request_id, phase="failed",
+                                 message=f"存储维护失败（{type(exc).__name__}），未开放流量，请检查迁移备份")
+            release_restart(paths)
+            return 4
+
     # 防止新实例的 watcher 重复处理同一请求；状态和锁保留到健康检查结束。
     paths.request.unlink(missing_ok=True)
     write_restart_status(
@@ -611,6 +626,7 @@ def _submit_and_wait(args: argparse.Namespace) -> int:
         requested_by="local-cli",
         drain_timeout_seconds=_timeout("RESTART_DRAIN_TIMEOUT", 120.0),
         startup_timeout_seconds=_timeout("RESTART_STARTUP_TIMEOUT", 60.0),
+        optimize_storage=args.optimize_storage,
     )
     try:
         submit_restart(paths, request, pid)
@@ -622,6 +638,8 @@ def _submit_and_wait(args: argparse.Namespace) -> int:
         return 0
 
     deadline = time.monotonic() + request.drain_timeout_seconds + request.startup_timeout_seconds + 30
+    if args.optimize_storage:
+        deadline += 1800
     while time.monotonic() < deadline:
         status = read_json(paths.status) or {}
         if status.get("request_id") == request.request_id and status.get("phase") in TERMINAL_PHASES:
@@ -636,6 +654,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Kemo 网关平滑重启")
     parser.add_argument("--reason", default="manual restart", help="重启原因")
     parser.add_argument("--force", action="store_true", help="Drain 超时后仍继续重启")
+    parser.add_argument("--optimize-storage", action="store_true", help="排空并停机后备份和压缩数据库")
     parser.add_argument("--no-wait", action="store_true", help="提交后立即返回")
     parser.add_argument("--status", action="store_true", help="显示最近一次重启状态")
     parser.add_argument("--preflight", action="store_true", help="只执行重启前检查")

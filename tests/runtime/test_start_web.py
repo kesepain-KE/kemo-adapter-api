@@ -69,6 +69,10 @@ def test_start_web_loads_project_env_and_process_values_take_priority(
 
     monkeypatch.setattr(start_web, "load_startup_environment", load_test_env)
 
+    # Build the application only against the test data directory.
+    from api import server
+    app = server.create_app(live_config_root=tmp_path)
+    monkeypatch.setitem(vars(server), "app", app)
     captured: dict = {}
 
     class FakeConfig:
@@ -91,7 +95,10 @@ def test_start_web_loads_project_env_and_process_values_take_priority(
     monkeypatch.setattr(start_web, "write_pid_metadata", lambda *args, **kwargs: None)
     monkeypatch.setattr(start_web, "clear_pid_metadata", lambda *args, **kwargs: None)
 
-    assert start_web.main() == 0
+    try:
+        assert start_web.main() == 0
+    finally:
+        app.state.registry.store.close()
     assert captured["host"] == "127.0.0.8"
     assert captured["port"] == 9876
     assert captured["log_level"] == "debug"

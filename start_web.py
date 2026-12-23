@@ -156,6 +156,10 @@ def _port_has_listener(host: str, port: int) -> bool:
 
 def _startup_conflict(paths: RestartPaths, *, host: str, port: int) -> str | None:
     """返回启动冲突类型；陈旧 PID 文件不会阻止新实例。"""
+    maintenance_pid = (read_json(paths.lock) or {}).get("maintenance_pid")
+    if (isinstance(maintenance_pid, int) and process_exists(maintenance_pid)
+            and (read_json(paths.status) or {}).get("phase") == "maintenance"):
+        return "active_instance"
     metadata = read_json(paths.pid) or {}
     try:
         pid = int(metadata.get("pid", -1))
@@ -192,7 +196,12 @@ def preflight_main() -> int:
         _startup_options()
         # 独立进程导入可以发现当前运行实例因模块缓存而看不到的语法、
         # 依赖和应用装配错误。生命周期在这里不会启动，也不会接管端口。
-        from api.server import app as _app  # noqa: F401
+        from tempfile import TemporaryDirectory
+        from api.server import create_app
+        from core.config import Settings
+        with TemporaryDirectory() as directory:
+            probe = create_app(Settings.from_env(), live_config_root=Path(directory))
+            probe.state.registry.store.close()
     except Exception:
         return 2
     return 0
