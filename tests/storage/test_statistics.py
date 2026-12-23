@@ -324,7 +324,16 @@ def test_gateway_key_usage_counts_tool_action_as_success(tmp_path: Path) -> None
     asyncio.run(scenario())
 
 
-def test_llm_and_retrieval_executors_count_actual_calls_once(tmp_path: Path) -> None:
+def test_llm_and_retrieval_executors_count_actual_calls_once(tmp_path: Path, monkeypatch) -> None:
+    fixed = datetime(2026, 12, 23, 4, 0, tzinfo=timezone.utc)
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed.astimezone(tz) if tz else fixed.replace(tzinfo=None)
+
+    monkeypatch.setattr("storage.statistics.datetime", FixedDatetime)
+
     async def scenario() -> None:
         async with AsyncExitStack() as resources:
             store = StatisticsStore(tmp_path / "storage")
@@ -371,8 +380,7 @@ def test_llm_and_retrieval_executors_count_actual_calls_once(tmp_path: Path) -> 
             )
             await retrieval.rerank(rerank_request, rerank_context)
 
-            day = next((tmp_path / "storage" / "daily").rglob("*.sqlite3")).stem
-            daily = await store.daily(day)
+            daily = await store.daily("2026-12-23")
             assert daily["calls"] == 3
             assert daily["successes"] == 3
             assert daily["replay_count"] == 2
