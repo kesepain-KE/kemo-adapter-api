@@ -2,11 +2,15 @@
 
 <p align="center"><img src="kemo-adapter-api.png" alt="Kemo Gateway Logo" width="160"></p>
 <p align="center"><a href="README.md">简体中文</a> · <strong>English</strong></p>
-<p align="center"><img src="https://img.shields.io/badge/gateway-2.3.1-blue" alt="Gateway version 2.3.1"> <img src="https://img.shields.io/badge/Kemo%20Protocol-2.0-7c5cff" alt="Kemo Protocol 2.0"> <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-green.svg" alt="Apache License 2.0"></a></p>
+<p align="center"><img src="https://img.shields.io/badge/gateway-2.3.2-blue" alt="Gateway version 2.3.2"> <img src="https://img.shields.io/badge/Kemo%20Protocol-2.0-7c5cff" alt="Kemo Protocol 2.0"> <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-green.svg" alt="Apache License 2.0"></a></p>
 
 Kemo Gateway brings model services together for AI agents. Connect your providers once, give agents stable model names, and manage provider credentials, available models and usage policies in one place.
 
 **[Documentation site](https://kesepain-ke.github.io/kemo-agent-doc/) · [Agent operations guide](agent/_doc/README.md)**
+
+<p align="center">
+  <a href="kemo-web-UI.png"><img src="kemo-web-UI.png" alt="Kemo Gateway web console" width="100%"></a>
+</p>
 
 ## What the gateway does
 

@@ -3,7 +3,7 @@
 <p align="center"><img src="kemo-adapter-api.png" alt="Kemo Gateway Logo" width="160"></p>
 <p align="center"><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
 <p align="center">
-<img src="https://img.shields.io/badge/gateway-2.3.1-blue" alt="Gateway version 2.3.1">
+<img src="https://img.shields.io/badge/gateway-2.3.2-blue" alt="Gateway version 2.3.2">
 <img src="https://img.shields.io/badge/Kemo%20Protocol-2.0-7c5cff" alt="Kemo Protocol 2.0">
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-green.svg" alt="Apache License 2.0"></a>
 </p>
@@ -11,6 +11,10 @@
 Kemo Gateway 为智能体统一管理模型服务。把不同提供商接入网关后，智能体使用统一的连接方式调用模型，用户可以集中维护提供商、密钥、可用模型与调用策略。
 
 **[文档站](https://kesepain-ke.github.io/kemo-agent-doc/) · [智能体操作指南](agent/_doc/README.md)**
+
+<p align="center">
+  <a href="kemo-web-UI.png"><img src="kemo-web-UI.png" alt="Kemo Gateway 网页控制台" width="100%"></a>
+</p>
 
 ## 网关能做什么
 
