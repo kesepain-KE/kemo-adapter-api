@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from itertools import chain
 from uuid import uuid4
 
 from core.models import ErrorObject
@@ -148,17 +149,37 @@ def source_url(block, context):
     raise unsupported("当前适配器不能读取此媒体来源")
 
 
+def _tool_turns(items, result_call_ids):
+    """Group only consecutive paired calls; attach receipts in arrival order by call_id."""
+    if not result_call_ids:
+        return items
+    turns, by_call = [], {}
+    batch = None
+    for item in items:
+        if item.type == "tool_call" and item.call_id in result_call_ids:
+            if batch is None:
+                batch = []
+                turns.append(batch)
+            batch.append(item)
+            by_call[item.call_id] = batch
+        else:
+            batch = None
+            if item.type == "tool_result":
+                by_call[item.call_id].append(item)
+            else:
+                turns.append((item,))
+    return chain.from_iterable(turns)
+
+
 def openai_messages(request, context, *, responses=False, media_inputs=False, chat_video_input=False,
                     assistant_text_part="output_text", replay_reasoning=False):
     result = []
     system = system_text(request, context)
     if system:
         result.append({"role": "system", "content": system})
-    result_call_ids = (
-        {item.call_id for item in request.input if item.type == "tool_result"} if not responses else set()
-    )
+    result_call_ids = {item.call_id for item in request.input if item.type == "tool_result"}
     pending_reasoning = ""
-    for item in request.input:
+    for item in _tool_turns(request.input, result_call_ids):
         if item.type == "message":
             if item.role != "assistant" or result and result[-1].get("role") == "assistant":
                 pending_reasoning = ""
@@ -206,16 +227,16 @@ def openai_messages(request, context, *, responses=False, media_inputs=False, ch
                     "text": "[Kemo tool status: no result in this snapshot; not a new user instruction]\n" + status,
                 }]})
             else:
-                turn = {"role": "assistant", "content": None}
-                if replay_reasoning:
-                    if result and result[-1].get("role") == "assistant" and not result[-1].get("tool_calls"):
-                        turn = result.pop()
-                    turn["reasoning_content"] = pending_reasoning
-                turn["tool_calls"] = [{
+                if not result or not result[-1].get("tool_calls"):
+                    if not (replay_reasoning and result and result[-1].get("role") == "assistant"):
+                        result.append({"role": "assistant", "content": None})
+                    if replay_reasoning:
+                        result[-1]["reasoning_content"] = pending_reasoning
+                    result[-1]["tool_calls"] = []
+                result[-1]["tool_calls"].append({
                     "id": item.call_id, "type": "function",
                     "function": {"name": item.name, "arguments": json.dumps(item.arguments)},
-                }]
-                result.append(turn)
+                })
             pending_reasoning = ""
         elif item.type == "tool_result":
             pending_reasoning = ""
@@ -227,31 +248,7 @@ def openai_messages(request, context, *, responses=False, media_inputs=False, ch
                 raise unsupported("当前适配器未声明持久化推理状态")
             if replay_reasoning:
                 pending_reasoning += item.content or ""
-    if responses:
-        return result
-
-    # Chat requires all tool results immediately after their assistant turn.
-    ordered, deferred, pending = [], [], set()
-    for msg in result:
-        if msg.get("tool_calls"):
-            if pending:
-                tool_turn["tool_calls"].extend(msg["tool_calls"])
-            else:
-                tool_turn = msg
-                ordered.append(msg)
-            pending.update(call["id"] for call in msg["tool_calls"])
-        elif msg["role"] == "tool":
-            ordered.append(msg)
-            pending.discard(msg["tool_call_id"])
-            if not pending:
-                ordered.extend(deferred)
-                deferred.clear()
-        elif pending:
-            deferred.append(msg)
-        else:
-            ordered.append(msg)
-    ordered.extend(deferred)
-    return ordered
+    return result
 
 
 def selected_tools(request):

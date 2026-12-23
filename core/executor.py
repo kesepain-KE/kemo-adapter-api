@@ -343,6 +343,9 @@ class GatewayExecutor:
                 "reason": "invalid_tool_arguments",
                 "details": {"invalid_tool_calls": invalid_calls},
             }
+            from provider.tool_arguments import is_subagent_status
+            if len(calls) == 1 and is_subagent_status(calls[0]):
+                safe_details["details"]["subagent_status_only"] = True
             response = KemoResponse(
                 protocol_version=request.protocol_version,
                 id=response.id,

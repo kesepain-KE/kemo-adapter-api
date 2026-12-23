@@ -285,26 +285,6 @@ def _safe_parse_error(value: Any, raw: str | None) -> dict[str, Any]:
     return safe_parse_error(value, raw_arguments=raw)
 
 
-def _matches_type(value: Any, expected: Any) -> bool:
-    expected_types = expected if isinstance(expected, list) else [expected]
-    for item in expected_types:
-        if item == "object" and isinstance(value, dict):
-            return True
-        if item == "array" and isinstance(value, list):
-            return True
-        if item == "string" and isinstance(value, str):
-            return True
-        if item == "integer" and isinstance(value, int) and not isinstance(value, bool):
-            return True
-        if item == "number" and isinstance(value, (int, float)) and not isinstance(value, bool):
-            return True
-        if item == "boolean" and isinstance(value, bool):
-            return True
-        if item == "null" and value is None:
-            return True
-    return expected is None
-
-
 def _schema_errors(
     value: Any,
     schema: Mapping[str, Any],
@@ -358,7 +338,9 @@ def _schema_errors(
             errors.append({"kind": "schema", "path": path})
         return errors
 
-    if not _matches_type(value, schema.get("type")):
+    from provider.tool_arguments import matches_tool_type
+
+    if not matches_tool_type(value, schema.get("type")):
         errors.append({"kind": "type", "path": path})
         return errors
     if "enum" in schema and isinstance(schema.get("enum"), list):
@@ -433,7 +415,7 @@ def validate_tool_call_output(
     """Validate all output tool calls and return only safe diagnostics."""
 
     from core.models import ToolCallItem
-    from provider.tool_arguments import normalize_shell_timeout
+    from provider.tool_arguments import normalize_tool_arguments
 
     schemas: dict[str, Mapping[str, Any]] = {}
     for tool in tools:
@@ -466,7 +448,7 @@ def validate_tool_call_output(
                 diagnostic["validation_error"] = {"kind": "unknown_tool"}
             else:
                 if not native_replay:
-                    normalize_shell_timeout(item, schema)
+                    normalize_tool_arguments(item, schema)
                 errors = _schema_errors(item.arguments, schema)
                 if errors:
                     diagnostic["validation_error"] = {"errors": errors}

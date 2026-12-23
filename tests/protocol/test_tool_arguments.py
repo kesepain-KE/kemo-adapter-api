@@ -581,3 +581,48 @@ def test_invalid_escape_keeps_location_not_command_in_gateway_diagnostics():
     assert diagnostic["parse_error"]["syntax"] == "invalid_escape"
     assert diagnostic["parse_error"]["column"] == raw.index(chr(92)) + 1
     assert "private-placeholder" not in str(diagnostic)
+
+
+def test_subagent_status_normalization_is_shared_by_stream_and_terminal():
+    import json
+
+    schema = {"type": "object", "properties": {
+        "action": {"type": "string"}, "task_id": {"type": "string"},
+        "timeout": {"type": ["number", "null"], "minimum": 0}, "wait": {"type": "boolean"},
+    }}
+    tool = ToolDefinition(name="subagent_dispatch", description="status", parameters=schema)
+    request = KemoRequest(
+        protocol_version="2.0", request_id="req_query_contract", attempt=1, model="test-model",
+        stream=True, system_prompt="", generation={"max_output_tokens": 32},
+        output={"modalities": ["text"]}, input=[MessageItem.text("user", "offline")],
+        tools=[tool], parallel_tool_calls=True,
+    )
+    record = ExecutionRecord(tenant_id="tenant", request_id=request.request_id, request_hash="hash",
+                             response_id="resp_query", model=request.model, provider_id="test", subject_id="subject")
+    gateway = GatewayExecutor.__new__(GatewayExecutor)
+
+    def terminal(timeout, *, action="status", native=False, mixed=False):
+        args = {"action": action, "task_id": "private-task", "timeout": timeout, "wait": True}
+        item = {"id": "call_query", "call_id": "callid_query", "name": tool.name, "type": "tool_call",
+                "arguments": args, "arguments_raw": json.dumps(args)}
+        req = request.model_copy(update={"extensions": {"kemo_context_fidelity": {}}}) if native else request
+        valid = gateway._valid_stream_tool_call(req, ProviderEvent(kind=ProviderEventKind.TOOL_COMPLETED, item=item))
+        output = [item]
+        if mixed:
+            output.append({**item, "id": "call_other", "call_id": "callid_other", "arguments_raw": None,
+                           "arguments": {"action": "call"}})
+        result = gateway._response_from_result(
+            req, record, ProviderResult(status="requires_action", output=output), SimpleNamespace(assets=None))
+        assert valid == (result.status == "requires_action")
+        return result
+
+    item, = terminal("60").output
+    assert item.arguments["timeout"] == 60
+    assert json.loads(item.arguments_raw)["timeout"] == "60"
+    for value in ("61", "60s", "060", "1.0", False):
+        result = terminal(value)
+        assert not result.output and result.incomplete_details["details"]["subagent_status_only"] is True
+        assert "private-task" not in str(result.incomplete_details)
+    assert not terminal("60", native=True).output
+    for rejected in (terminal("60", action="call"), terminal("60s", mixed=True)):
+        assert not rejected.output and "subagent_status_only" not in rejected.incomplete_details["details"]

@@ -137,9 +137,10 @@ def test_json_tool_receipt_reaches_upstream(adapter_type, mixed_content):
     assert invoke(adapter_type, handler, request).status == "completed"
 
 
+@pytest.mark.parametrize("adapter", [OpenAIChat, OpenAIResponses])
 @pytest.mark.parametrize("parallel", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
-def test_openai_chat_keeps_tool_results_adjacent_when_user_messages_interleave(parallel, stream):
+def test_openai_keeps_tool_results_adjacent_when_user_messages_interleave(adapter, parallel, stream):
     names = ["first", "second"] if parallel else ["first"]
     calls = [{
         "type": "tool_call", "id": f"call_{name}", "call_id": f"callid_{name}",
@@ -160,7 +161,22 @@ def test_openai_chat_keeps_tool_results_adjacent_when_user_messages_interleave(p
     ])
 
     def handler(http_request):
-        messages = json.loads(http_request.content)["messages"]
+        body = json.loads(http_request.content)
+        if adapter is OpenAIResponses:
+            items = body["input"]
+            assert [item.get("type", item.get("role")) for item in items] == [
+                "system", *(["function_call"] * len(names)), *(["function_call_output"] * len(names)), "user", "user",
+            ]
+            assert [item["call_id"] for item in items[1:1 + len(names)]] == [f"callid_{name}" for name in names]
+            assert [(item["call_id"], item["output"]) for item in items[1 + len(names):-2]] == [
+                (f"callid_{name}", f"receipt {name}") for name in reversed(names)
+            ]
+            assert [item["content"][0]["text"] for item in items[-2:]] == ["user update", "user followup"]
+            raw = {"status": "completed", "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "hello"}]},
+            ]}
+            return sse({"type": "response.completed", "response": raw}) if stream else httpx.Response(200, json=raw)
+        messages = body["messages"]
         assert [message["role"] for message in messages] == [
             "system", "assistant", *(["tool"] * len(names)), "user", "user",
         ]
@@ -176,12 +192,44 @@ def test_openai_chat_keeps_tool_results_adjacent_when_user_messages_interleave(p
             return sse({"choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": "stop"}]})
         return httpx.Response(200, json=chat_response())
 
-    result = invoke(OpenAIChat, handler, request, stream=stream)
+    result = invoke(adapter, handler, request, stream=stream)
     assert (result[-1].result if stream else result).status == "completed"
 
 
+@pytest.mark.parametrize("adapter", [OpenAIChat, OpenAIResponses])
+def test_openai_late_receipt_does_not_merge_distinct_turns(adapter):
+    calls = [{"type": "tool_call", "id": f"call_{i}", "call_id": f"callid_{i}",
+              "name": "lookup", "arguments": {"city": str(i)}} for i in (1, 2, 3)]
+    results = [{"type": "tool_result", "id": f"result_{i}", "call_id": f"callid_{i}",
+                "name": "lookup", "content": [{"type": "text", "text": str(i)}]} for i in (1, 2)]
+    update = {"type": "message", "id": "msg_update", "role": "user",
+              "content": [{"type": "text", "text": "next turn"}]}
+    history = [calls[0], update, calls[1], results[1], results[0], calls[2]]
+    request = chat_request(tools=[TOOL], input=history)
+    body = adapter(None).encode(request, CONTEXT, "model", UPSTREAM)
+    assert [item.id for item in request.input] == [item["id"] for item in history]
+    if adapter is OpenAIResponses:
+        items = body["input"]
+        assert [item.get("type", item.get("role")) for item in items] == [
+            "system", "function_call", "function_call_output", "user",
+            "function_call", "function_call_output", "function_call",
+        ]
+        assert [item["call_id"] for item in items if "call_id" in item] == [
+            "callid_1", "callid_1", "callid_2", "callid_2", "callid_3",
+        ]
+    else:
+        items = body["messages"]
+        assert [item["role"] for item in items] == ["system", "assistant", "tool", "user", "assistant", "tool", "user"]
+        for index, call_id in ((1, "callid_1"), (4, "callid_2")):
+            assert [call["id"] for call in items[index]["tool_calls"]] == [call_id]
+            assert items[index + 1]["tool_call_id"] == call_id
+        assert "callid_3" in items[-1]["content"][0]["text"]
+    assert items[3]["content"][0]["text"] == "next turn"
+
+
+@pytest.mark.parametrize("adapter", [OpenAIChat, OpenAIResponses])
 @pytest.mark.parametrize("has_result", [False, True])
-def test_openai_chat_projects_only_paired_calls_as_native_tools(has_result):
+def test_openai_preserves_pending_calls_without_inventing_receipts(adapter, has_result):
     items = [{
         "type": "tool_call", "id": f"call_{name}", "call_id": f"callid_{name}",
         "name": "lookup", "arguments": {"city": name},
@@ -196,6 +244,17 @@ def test_openai_chat_projects_only_paired_calls_as_native_tools(has_result):
             "name": "lookup", "content": [{"type": "text", "text": "first receipt"}],
         })
     request = chat_request(tools=[TOOL], input=items)
+
+    if adapter is OpenAIResponses:
+        encoded = adapter(None).encode(request, CONTEXT, "model", UPSTREAM)["input"]
+        assert [item.get("type", item.get("role")) for item in encoded] == [
+            "system", "function_call", *(["function_call_output"] if has_result else []), "function_call", "user",
+        ]
+        assert encoded[-2]["call_id"] == "callid_pending"
+        assert encoded[-1]["content"][0]["text"] == "tool still pending"
+        if has_result:
+            assert (encoded[2]["call_id"], encoded[2]["output"]) == ("callid_first", "first receipt")
+        return
 
     def handler(http_request):
         messages = json.loads(http_request.content)["messages"]
