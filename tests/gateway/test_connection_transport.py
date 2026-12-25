@@ -2,14 +2,16 @@ import asyncio
 import json
 from pathlib import Path
 import sqlite3
+import ssl
 
+import httpcore
 import httpx
 import pytest
 import yaml
 
 from core.provider_contract import ProviderEventKind as Kind, ProviderException
 from gateway.auth import RequestHeaders
-from gateway.domain import Upstream
+from gateway.domain import ConfigurationError, Upstream
 from gateway.store import Store
 from gateway.transport import Transport
 from tests.support.chat_adapters import UPSTREAM
@@ -277,6 +279,89 @@ def test_legacy_auth_conversion_is_once_and_keeps_credentials(tmp_path, caplog):
     store._migrate_auth_schemes()
     assert store._db.execute("SELECT COUNT(*) FROM audit WHERE action='auth-scheme-conversion'").fetchone()[0] == 1
     store.close()
+
+
+@pytest.mark.parametrize("proxy", [None, "http://proxy.example:8080", "https://proxy.example:8080"])
+def test_https_pins_ip_but_uses_each_tls_peers_hostname(monkeypatch, proxy):
+    streams = []
+
+    class Stream(httpcore.AsyncMockStream):
+        def __init__(self):
+            replies = [b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"]
+            if proxy:
+                replies.insert(0, b"HTTP/1.1 200 Connection established\r\n\r\n")
+            super().__init__(replies)
+            self.sent = bytearray()
+            self.names = []
+            self.closed = False
+
+        async def write(self, buffer, timeout=None):
+            self.sent.extend(buffer)
+
+        async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+            assert ssl_context.verify_mode == ssl.CERT_REQUIRED and ssl_context.check_hostname
+            tls = ssl_context.wrap_bio(ssl.MemoryBIO(), ssl.MemoryBIO(), server_hostname=server_hostname)
+            self.names.append(tls.server_hostname)
+            return self
+
+        async def aclose(self):
+            self.closed = True
+            await super().aclose()
+
+    async def connect(self, host, port, **kwargs):
+        assert (host, port) == (("proxy.example", 8080) if proxy else ("93.184.216.34", 8443))
+        streams.append(Stream())
+        return streams[-1]
+
+    async def resolve(host, port, **kwargs):
+        ip = "127.0.0.1" if host == "proxy.example" else "93.184.216.34"
+        return [(None, None, None, None, (ip, port))]
+
+    async def scenario():
+        monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", connect)
+        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+        transport = Transport()
+        try:
+            hosts = ["target.example", "second.example"] if proxy else ["target.example"]
+            for host in hosts:
+                upstream = Upstream(id="relay", name="Relay", adapter_id="openai-chat",
+                                    base_url=f"https://{host}:8443", proxy=proxy)
+                assert await transport.json(upstream, "/test", {}, method="GET") == {}
+                stream = streams[-1]
+                if proxy:
+                    assert stream.sent.startswith(b"CONNECT 93.184.216.34:8443 HTTP/1.1\r\nHost: 93.184.216.34:8443\r\n")
+                assert f"GET /test HTTP/1.1\r\nHost: {host}:8443\r\n".encode() in stream.sent
+                expected = ["proxy.example", host] if proxy and proxy.startswith("https:") else [host]
+                assert stream.names == expected
+            assert len(transport._proxy_clients) == (2 if proxy else 0)
+        finally:
+            await transport.close()
+        assert all(stream.closed for stream in streams)
+        assert all(client.is_closed for client in transport._proxy_clients.values())
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("unsafe", ["10.0.0.1", "169.254.169.254", "100.100.100.200"])
+def test_https_proxy_rejects_mixed_dns_before_connect(monkeypatch, unsafe):
+    async def resolve(host, port, **kwargs):
+        assert host == "target.example"
+        return [(None, None, None, None, (ip, port)) for ip in ("93.184.216.34", unsafe)]
+
+    async def scenario():
+        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+        upstream = Upstream(id="relay", name="Relay", adapter_id="openai-chat",
+                            base_url="https://target.example", proxy="http://proxy.example")
+        transport = Transport()
+        try:
+            with pytest.raises(ConfigurationError) as exc:
+                await transport.json(upstream, "/test", {}, method="GET")
+            assert exc.value.code == "UNSAFE_UPSTREAM_ADDRESS"
+            assert not transport._proxy_clients
+        finally:
+            await transport.close()
+
+    asyncio.run(scenario())
 
 
 def test_proxy_clients_are_separate_and_targets_are_still_checked(monkeypatch):
