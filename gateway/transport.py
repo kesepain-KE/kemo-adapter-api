@@ -7,6 +7,7 @@ import ipaddress
 import json
 import socket
 import re
+import ssl
 from urllib.parse import urlsplit
 
 import httpx
@@ -105,6 +106,19 @@ async def safe_addresses(base_url: str, allow_private: bool) -> tuple[str, ...]:
     return addresses
 
 
+def _tunnel_ssl_context(hostname: str) -> ssl.SSLContext:
+    # httpcore uses the CONNECT IP for tunnel TLS too. Bind SNI and certificate
+    # verification to this origin only, leaving the proxy's own TLS untouched.
+    context = httpx.create_ssl_context(trust_env=False)
+    wrap_bio = context.wrap_bio
+
+    def wrap_tunnel(incoming, outgoing, server_side=False, server_hostname=None, session=None):
+        return wrap_bio(incoming, outgoing, server_side=server_side, server_hostname=hostname, session=session)
+
+    context.wrap_bio = wrap_tunnel
+    return context
+
+
 _MAX_EVENT_BYTES = 1024 * 1024
 
 
@@ -168,20 +182,24 @@ class Transport:
                 # Connect to the checked address, retaining TLS SNI and the HTTP Host.
                 # DNS is not consulted a second time by httpcore.
                 host_header = url.netloc.decode()
-                extensions = {"sni_hostname": url.host}
-                url = url.copy_with(host=addresses[0])
                 proxy = getattr(upstream, "proxy", None)
                 if proxy:
                     # Validate the target and pin its checked IP even through a
                     # proxy. The proxy is an explicitly configured egress hop;
                     # it may be local but never metadata/link-local.
                     await safe_addresses(proxy, True)
-                    cache_key = (urlsplit(base_url).netloc, proxy)
+                    # httpcore forwards request extensions to the proxy's own TLS.
+                    extensions = {}
+                    cache_key = (url.scheme, host_header, proxy)
                     if cache_key not in self._proxy_clients:
+                        verify = _tunnel_ssl_context(url.raw_host.decode("ascii")) if url.scheme == "https" else True
                         self._proxy_clients[cache_key] = httpx.AsyncClient(
-                            proxy=proxy, trust_env=False, follow_redirects=False,
+                            proxy=proxy, verify=verify, trust_env=False, follow_redirects=False,
                         )
                     client = self._proxy_clients[cache_key]
+                else:
+                    extensions = {"sni_hostname": url.host}
+                url = url.copy_with(host=addresses[0])
             else:
                 host_header, extensions = url.netloc.decode(), {}
             payload = {"json": body}
